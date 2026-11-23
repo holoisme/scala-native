@@ -302,6 +302,19 @@ package object runtime {
     obj.toString
   }
 
+  @noinline
+  @exported("scalanative_checkObjectType")
+  def checkObjectType(obj: Object, cls: Class[?]): Int = {
+      val result = cls.isInstance(obj)
+      // println(s"Checking object ${obj.toString} with class ${cls.getSimpleName()}: ${result}")
+      // cls.isInstance(obj)
+      if(result) {
+          1
+      } else {
+          0
+      }
+  }
+
   @extern private[runtime] object StackOverflowGuards {
     @name("scalanative_StackOverflowGuards_size")
     def size: Int = extern

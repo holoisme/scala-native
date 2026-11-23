@@ -49,24 +49,24 @@ PyTypeObject *scalanative_PyType_allocFromRtti(Rtti *rtti) {
     }
 
     char *name = Rtti_name(rtti);
-    fprintf(stderr, "Allocating type \"%s\"...\n", name);
-    fflush(stderr);
+    // fprintf(stderr, "Allocating type \"%s\"...\n", name);
+    // fflush(stderr);
 
     if (name == NULL) {
         return NULL;
     }
 
-    PyType_Slot* slots = scalanative_PyType_decideSlots(rtti, name);
+    PyType_Slot* slots = scalanative_PyType_generateSlots(rtti, name);
 
     PyType_Spec spec = {
         .name = name,
         .basicsize = rtti->size,
         .itemsize = 0,
         .flags =
-            Py_TPFLAGS_DEFAULT |
             Py_TPFLAGS_BASETYPE |
-            Py_TPFLAGS_DISALLOW_INSTANTIATION |
-            Py_TPFLAGS_IMMUTABLETYPE,
+            Py_TPFLAGS_DISALLOW_INSTANTIATION | // we'll write constructors of our own
+            Py_TPFLAGS_IMMUTABLETYPE |
+            Py_TPFLAGS_HAVE_GC,
         .slots = slots
     };
 
@@ -107,6 +107,7 @@ void *scalanative_GC_alloc(Rtti *info, size_t size) {
     size = (size + 7) & ~((size_t)7); // alignment
 
     Object *alloc = (Object *) PyObject_Calloc(1, size);
+
     // fprintf(stderr, "Allocation [%zu bytes]: %p\n", size, alloc);
     // fflush(stderr);
 
@@ -205,5 +206,23 @@ int scalanative_InitPySetType(Object *object) {
 
     return 0;
 }
+
+int PyBool_Check_fn(PyObject *object) {
+    return PyBool_Check(object);
+}
+
+int PyLong_Check_fn(PyObject *object) {
+    return PyLong_Check(object);
+}
+
+int PyFloat_Check_fn(PyObject *object) {
+    return PyFloat_Check(object) || PyLong_Check(object);
+}
+
+int PyUnicode_Check_fn(PyObject *object) {
+    return PyUnicode_Check(object);
+}
+
+int scalanative_checkObjectType(PyObject *object, PyObject *cls);
 
 #endif

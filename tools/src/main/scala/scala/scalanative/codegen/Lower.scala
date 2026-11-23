@@ -2259,7 +2259,7 @@ private[scalanative] object Lower {
 
           val charsValue =
             nir.Val.StructValue(
-              meta.defaultPythonHeaderVals.toList :::
+              meta.pyImmortalHeader.toList :::
                 rtti(CharArrayCls).const ::
                 meta.lockWordVals :::
                 charsLength ::
@@ -2297,7 +2297,7 @@ private[scalanative] object Lower {
 
           val stringValue =
             nir.Val.StructValue(
-              meta.defaultPythonHeaderVals.toList :::
+              meta.pyImmortalHeader.toList :::
                 rtti(StringCls).const ::
                 meta.lockWordVals ++
                 fieldValues

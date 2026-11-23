@@ -15,11 +15,11 @@ static PyObject *scala_Some_get(Object *self, PyObject *_) {
 }
 
 static PyObject *scala_Some_is_some(Object *self, PyObject *_) {
-    return PyBool_FromLong(1);
+    return Py_True;
 }
 
 static PyObject *scala_Some_is_none(Object *self, PyObject *_) {
-    return PyBool_FromLong(0);
+    return Py_False;
 }
 
 static PyMethodDef scala_Some_methods[] = {
@@ -54,11 +54,11 @@ static PyObject *scala_None$_get(Object *self, PyObject *_) {
 }
 
 static PyObject *scala_None$_is_some(Object *self, PyObject *_) {
-    return PyBool_FromLong(0);
+    return Py_False;
 }
 
 static PyObject *scala_None$_is_none(Object *self, PyObject *_) {
-    return PyBool_FromLong(1);
+    return Py_True;
 }
 
 static PyMethodDef scala_None$_methods[] = {

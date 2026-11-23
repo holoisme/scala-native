@@ -43,6 +43,30 @@ typedef struct ITableEntry {
     void **vtable;
 } ITableEntry;
 
+static int32_t FIELD_TY_BOOL   = 1;
+static int32_t FIELD_TY_LONG   = 2;
+static int32_t FIELD_TY_FLOAT  = 3;
+static int32_t FIELD_TY_STRING = 4;
+// static int32_t FIELD_TY_REF    = 5;
+
+static int32_t FIELD_FLAG_CONST    = 1;
+
+#ifdef USES_PYTHONABI
+typedef struct PyField {
+    char* name;
+    int32_t offset;
+    int32_t ty;
+    int32_t flags;
+} PyField;
+
+typedef struct PySlots {
+    PyMethodDef* methods;
+    PyCFunction meth_apply;
+    PyCFunction meth_length;
+    PyField* fields;
+} PySlots;
+#endif
+
 typedef struct Rtti {
     // Fields shared by all classes
 #ifdef USES_PYTHONABI
@@ -69,6 +93,7 @@ typedef struct Rtti {
 #ifdef USES_PYTHONABI
     PyTypeObject* pyType;   // NULL at init, a pytype will be allocated when
                             // this class is used to allocate an object
+    PySlots* pySlots;
 #endif
 } Rtti;
 

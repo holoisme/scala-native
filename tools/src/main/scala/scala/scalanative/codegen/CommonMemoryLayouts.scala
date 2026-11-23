@@ -47,6 +47,8 @@ private[codegen] class CommonMemoryLayouts(implicit meta: Metadata) {
     private val dynMapType = if (usesDynMap) Some(DynamicHashMap.ty) else None
     private val pyTypeCache =
       if (meta.usesPythonAbi) Some(nir.Type.Ptr) else None
+    private val pySlots =
+      if (meta.usesPythonAbi) Some(nir.Type.Ptr) else None
     // Common layout not including variable-sized virtual table
     private val baseLayout =
       meta.pythonHeaderType.toList :::
@@ -59,6 +61,7 @@ private[codegen] class CommonMemoryLayouts(implicit meta: Metadata) {
         nir.Type.Ptr :: // itables
         nir.Type.Ptr :: // superClass
         pyTypeCache.toList :::
+        pySlots.toList :::
         dynMapType.toList :::
         Nil
 
@@ -78,8 +81,9 @@ private[codegen] class CommonMemoryLayouts(implicit meta: Metadata) {
     final val ItablesIdx = ITableSizeIdx + 1
     final val SuperClassIdx = ItablesIdx + 1
     final val PyTypeCacheIdx = if (meta.usesPythonAbi) SuperClassIdx + 1 else -1
+    final val PySlotsIdx = if (meta.usesPythonAbi) PyTypeCacheIdx + 1 else -1
     private final val SuperClassMergerIdx =
-      if (meta.usesPythonAbi) PyTypeCacheIdx else SuperClassIdx
+      if (meta.usesPythonAbi) PySlotsIdx else SuperClassIdx
     final val DynmapIdx = if (usesDynMap) SuperClassMergerIdx + 1 else -1
     final val VtableIdx =
       if (usesDynMap) DynmapIdx + 1 else SuperClassMergerIdx + 1

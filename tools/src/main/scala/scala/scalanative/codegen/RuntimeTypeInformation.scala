@@ -1,7 +1,9 @@
 package scala.scalanative
 package codegen
 
-import scalanative.linker.{Class, ScopeInfo, Trait}
+import scalanative.linker.Class
+import scalanative.linker.ScopeInfo
+import scalanative.linker.Trait
 import scalanative.util.unreachable
 
 private[codegen] class RuntimeTypeInformation(info: ScopeInfo)(implicit
@@ -63,8 +65,13 @@ private[codegen] class RuntimeTypeInformation(info: ScopeInfo)(implicit
 
   val name: nir.Global.Member = info.name.member(nir.Sig.Generated("type"))
   val const: nir.Val.Global = nir.Val.Global(name, nir.Type.Ptr)
-  val pyname: nir.Global.Member = info.name.member(nir.Sig.Generated("pytype"))
-  val pyconst: nir.Val.Global = nir.Val.Global(name, nir.Type.Ptr)
+  val pySlots =
+    nir.Val.Global(
+      info.name.member(nir.Sig.Generated("pySlots")),
+      nir.Type.Ptr
+    )
+  // val pyname: nir.Global.Member = info.name.member(nir.Sig.Generated("pytype"))
+  // val pyconst: nir.Val.Global = nir.Val.Global(name, nir.Type.Ptr)
   val struct: nir.Type.StructValue = info match {
     case cls: Class =>
       meta.layouts.ClassRtti
@@ -83,9 +90,10 @@ private[codegen] class RuntimeTypeInformation(info: ScopeInfo)(implicit
     )
 
     val pyTypeCache = if (meta.usesPythonAbi) Some(nir.Val.Null) else None
+    // val pySlots = if (meta.usesPythonAbi) Some(nir.Val.Null) else None
 
     val base = nir.Val.StructValue(
-      meta.defaultPythonHeaderVals.toList :::
+      meta.pyImmortalHeader.toList :::
         classConst :: meta.lockWordVals :::
         typeId ::
         interfacesCount ::
@@ -117,6 +125,7 @@ private[codegen] class RuntimeTypeInformation(info: ScopeInfo)(implicit
             itable.const ::
             superClass ::
             pyTypeCache.toList :::
+            pySlots :: //.toList :::
             dynmap :::
             meta.vtable(cls).value ::
             Nil
