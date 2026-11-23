@@ -2,17 +2,43 @@ package scala.scalanative
 package codegen
 
 import scala.collection.mutable
-
 import scala.scalanative.build.Logger
-import scala.scalanative.linker.{
-  Class, Field, ReachabilityAnalysis, ScopeInfo, Unavailable
-}
+import scala.scalanative.linker.Class
+import scala.scalanative.linker.Field
+import scala.scalanative.linker.ReachabilityAnalysis
+import scala.scalanative.linker.ScopeInfo
+import scala.scalanative.linker.Unavailable
+import scala.scalanative.nir.Type.Ptr
+import scala.scalanative.nir.Type.Bool
+import scala.scalanative.nir.Type.Size
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type.Int128
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type.ArrayValue
+import scala.scalanative.nir.Type.StructValue
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type.Ref
+import scala.scalanative.nir.Type.Vararg
+import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type.Virtual
+import scala.scalanative.nir.Type.Var
+import scala.scalanative.nir.Type
+import scala.scalanative.util.unreachable
 
 // scalafmt: { maxColumn = 120}
 private[codegen] object Generate {
   private implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
   private implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
+
   import Impl._
+  import PythonHelper._
 
   def apply(entry: Option[nir.Global.Top], defns: Seq[nir.Defn])(implicit
       meta: Metadata
@@ -20,6 +46,103 @@ private[codegen] object Generate {
     (new Impl(entry, defns)).generate()
 
   implicit def reachabilityAnalysis(implicit meta: Metadata): ReachabilityAnalysis.Result = meta.analysis
+
+  private val FIELD_TY_BOOL   = 1
+  private val FIELD_TY_LONG   = 2
+  private val FIELD_TY_FLOAT  = 3
+  private val FIELD_TY_STRING = 4
+  private val FIELD_TY_REF    = 5
+
+  private val FIELD_FLAG_CONST = 1;
+
+  // as defined in https://docs.python.org/3/c-api/structures.html#c.PyMethodDef
+  private val PyMethodDefTy =
+    nir.Type.StructValue(
+      Seq(
+        nir.Type.Ptr, // ml_name
+        nir.Type.Ptr, // ml_meth
+        nir.Type.Int, // ml_flags
+        nir.Type.Ptr  // ml_doc
+      )
+    )
+
+  private val PyFieldTy =
+    nir.Type.StructValue(
+      Seq(
+        nir.Type.Ptr, // name
+        nir.Type.Int, // offset
+        nir.Type.Int, // type
+        nir.Type.Int, // flags
+      )
+    )
+
+  private val PySlotsTy =
+    nir.Type.StructValue(Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Ptr, nir.Type.Ptr))
+
+  private def pyMethodDefsName(cls: linker.Class): nir.Global.Member =
+    cls.name.member(nir.Sig.Generated("pyMethodDefs"))
+
+  private def pyFieldsName(cls: linker.Class): nir.Global.Member =
+    cls.name.member(nir.Sig.Generated("pyFields"))
+
+  private def pySlotsName(cls: linker.Class): nir.Global.Member =
+    cls.name.member(nir.Sig.Generated("pySlots"))
+
+  private def cString(value: String): nir.Val =
+    nir.Val.Const(
+      nir.Val.ByteString(
+        value.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+      )
+    )
+
+  private def methodDefValue(
+    name: String,
+    callback: nir.Global.Member,
+    flags: Int
+  ): nir.Val =
+    nir.Val.StructValue(
+      Seq(
+        cString(name),
+        nir.Val.Global(callback, nir.Type.Ptr),
+        nir.Val.Int(flags),
+        nir.Val.Null
+      )
+    )
+
+  private def pythonFieldValue(
+    name: String,
+    offset: Int,
+    ty: Int,
+    flags: Int
+  ): nir.Val =
+    nir.Val.StructValue(
+      Seq(
+        cString(name),
+        nir.Val.Int(offset),
+        nir.Val.Int(ty),
+        nir.Val.Int(flags)
+      )
+    )
+
+  private val PyMethodDefTerminator: nir.Val =
+    nir.Val.StructValue(
+      Seq(
+        nir.Val.Null,
+        nir.Val.Null,
+        nir.Val.Int(0),
+        nir.Val.Null
+      )
+    )
+
+  private val PyFieldTerminator: nir.Val =
+    nir.Val.StructValue(
+      Seq(
+        nir.Val.Null,
+        nir.Val.Int(0),
+        nir.Val.Int(0),
+        nir.Val.Int(0),
+      )
+    )
 
   private class Impl(entry: Option[nir.Global.Top], defns: Seq[nir.Defn])(implicit
       meta: Metadata
@@ -30,7 +153,7 @@ private[codegen] object Generate {
       genDefnsExcludingGenerated()
       genInjects()
       if (meta.usesPythonAbi) {
-        genPythonRttiDecl()
+        genPythonDecl()
       }
 
       entry.fold(genLibraryInit())(genMain(_))
@@ -46,13 +169,61 @@ private[codegen] object Generate {
       buf.toSeq
     }
 
-//     private val StringClass = nir.Global.Top("java.lang.String")
-//
-//     private def stringRtti: nir.Val.Global = {
-//         val cls = reachabilityAnalysis.infos(StringClass).asInstanceOf[Class]
-//
-//         meta.rtti(cls).const
-//     }
+    private def declareCFunction(name: String, sig: nir.Type.Function): nir.Val.Global = {
+      val global = extern(name)
+
+      buf.find(_.name == global) match {
+        case Some(decl: nir.Defn.Declare) =>
+          require(decl.ty == sig, s"Conflicting declaration for $name: ${decl.ty} != $sig")
+
+        case Some(defn: nir.Defn.Define) =>
+          require(defn.ty == sig, s"Conflicting definition for $name: ${defn.ty} != $sig")
+
+        case Some(other) =>
+          throw new IllegalStateException(
+            s"$name already exists as an incompatible NIR definition: $other"
+          )
+
+        case None =>
+          buf += nir.Defn.Declare(
+            nir.Attrs.None,
+            global,
+            sig
+          )
+      }
+
+      nir.Val.Global(global, nir.Type.Ptr)
+    }
+
+    private def genPythonDecl(): Unit =
+      buf += nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PySetTypeName, PySetTypeSig)
+      buf += nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PyCheckArgCountDecl.name, PyCheckArgCountSig)
+      buf += nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), UnboxToPythonDecl.name, UnboxToPythonSig)
+      buf += nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), CheckObjectTypeDecl.name, CheckObjectTypeSig)
+
+      declareCFunction("PyTuple_GetItem", PyTupleGetItemSig)
+      declareCFunction("PyErr_Occurred", PyErrOccurredSig)
+      declareCFunction("PyLong_AsLongLong", PyLongAsLongLongSig)
+      declareCFunction("PyFloat_AsDouble", PyFloatAsDoubleSig)
+      declareCFunction("PyObject_IsTrue", PyObjectIsTrueSig)
+      declareCFunction("PyLong_FromLongLong", PyLongFromLongLongSig)
+      declareCFunction("PyLong_FromSsize_t", PyLongFromSsizeSig)
+      declareCFunction("PyLong_FromVoidPtr", PyLongFromVoidPtrSig)
+      declareCFunction("PyFloat_FromDouble", PyFloatFromDoubleSig)
+
+      declareCFunction("PyBool_Check_fn", PyBoolCheckSig)
+      declareCFunction("PyLong_Check_fn", PyLongCheckSig)
+      declareCFunction("PyFloat_Check_fn", PyFloatCheckSig)
+      declareCFunction("PyUnicode_Check_fn", PyUnicodeCheckSig)
+
+      declareCFunction("scalanative_python_bool", PyBoolFromIntSig)
+      declareCFunction("scalanative_python_none", PyNoneSig)
+
+      declareCFunction("PyLong_AsSsize_t", PyLongAsSsizeSig)
+      declareCFunction("PyLong_AsVoidPtr", PyLongAsVoidPtrSig)
+      declareCFunction("PyTuple_Size", PyTupleSizeSig)
+      declareCFunction("Py_IncRef", PyXIncRefSig)
+      declareCFunction("scalanative_python_no_matching_overload", PythonNoMatchingOverloadSig)
 
     private def collectStringLiterals(): Seq[nir.Val.String] = {
       val strings = mutable.LinkedHashSet.empty[String]
@@ -90,12 +261,740 @@ private[codegen] object Generate {
       buf ++= Lower.injects
     }
 
-    private def genPythonRttiDecl(): Unit =
-      buf += nir.Defn.Declare(
-        nir.Attrs.None.withIsExtern(true),
-        PySetTypeName,
-        PySetTypeSig
+    private def pythonMethodsFor(cls: linker.Class): Seq[(String, Seq[linker.Method])] = {
+      val bySignature = mutable.LinkedHashMap.empty[nir.Sig, linker.Method]
+
+      def addDeclaredMethods(scope: linker.ScopeInfo): Unit = {
+        scope.members.foreach {
+          case method: linker.Method if method.name.sig.isMethod && method.ty.args.length > 0 =>
+            // Class declarations are visited first, so they take precedence
+            // over the same signature declared by a trait.
+            // println(s"  ${method.name.sig.unmangled.show} | ${method.name.show}")
+            // println(s"  ${method.name.sig.unmangled.show}\t(${scope.name.id}, ${scope.name.show})")
+            bySignature.getOrElseUpdate(method.name.sig, method)
+
+          case _ => ()
+        }
+      }
+
+      // Only declarations owned by this class.
+      addDeclaredMethods(cls)
+
+      // Include interface/trait declarations, including inherited supertraits,
+      // but never traverse the class's parent class.
+      val visitedTraits = mutable.LinkedHashSet.empty[linker.Trait]
+
+      def visitTrait(traitInfo: linker.Trait): Unit = {
+        if (visitedTraits.add(traitInfo)) {
+          addDeclaredMethods(traitInfo)
+          traitInfo.traits.foreach(visitTrait)
+        }
+      }
+
+      cls.traits.foreach(visitTrait)
+
+      // PyMethodDef uses a name, not a Scala signature. Group overloads by
+      // source-level method name so they can share one Python dispatcher.
+      val byPythonName = mutable.LinkedHashMap.empty[String, mutable.ArrayBuffer[linker.Method]]
+
+      bySignature.values.foreach { method =>
+        method.name.sig.unmangled match {
+          case nir.Sig.Method(id, _, _) =>
+            byPythonName
+              .getOrElseUpdate(id, mutable.ArrayBuffer.empty[linker.Method])
+              .append(method)
+
+          case _ =>
+            ()
+        }
+      }
+
+      byPythonName.iterator.map {
+        case (name, methods) => name -> methods.toSeq
+      }.toSeq
+    }
+
+    private def pythonFieldsFor(cls: linker.Class): Seq[(String, Seq[linker.Field])] = {
+      val bySignature = mutable.LinkedHashMap.empty[nir.Sig, linker.Field]
+
+      def addDeclaredMethods(scope: linker.ScopeInfo): Unit = {
+        scope.members.foreach {
+          case field: linker.Field if field.name.sig.isField =>
+            // Class declarations are visited first, so they take precedence
+            // over the same signature declared by a trait.
+            // println(s"  ${method.name.sig.unmangled.show} | ${method.name.show}")
+            // println(s"  ${method.name.sig.unmangled.show}\t(${scope.name.id}, ${scope.name.show})")
+            bySignature.getOrElseUpdate(field.name.sig, field)
+
+          case _ => ()
+        }
+      }
+
+      // Only declarations owned by this class.
+      addDeclaredMethods(cls)
+
+      // Include interface/trait declarations, including inherited supertraits,
+      // but never traverse the class's parent class.
+//       val visitedTraits = mutable.LinkedHashSet.empty[linker.Trait]
+//
+//       def visitTrait(traitInfo: linker.Trait): Unit = {
+//         if (visitedTraits.add(traitInfo)) {
+//           addDeclaredMethods(traitInfo)
+//           traitInfo.traits.foreach(visitTrait)
+//         }
+//       }
+//
+//       cls.traits.foreach(visitTrait)
+
+      // PyMethodDef uses a name, not a Scala signature. Group overloads by
+      // source-level method name so they can share one Python dispatcher.
+      val byPythonName = mutable.LinkedHashMap.empty[String, mutable.ArrayBuffer[linker.Field]]
+
+      bySignature.values.foreach { method =>
+        method.name.sig.unmangled match {
+          case nir.Sig.Field(id, _) =>
+            byPythonName
+              .getOrElseUpdate(id, mutable.ArrayBuffer.empty[linker.Field])
+              .append(method)
+
+          case _ =>
+            ()
+        }
+      }
+
+      byPythonName.iterator.map {
+        case (name, fields) => name -> fields.toSeq
+      }.toSeq
+    }
+
+
+    private def pythonCallbackName(cls: linker.Class, pythonName: String): nir.Global.Member =
+      cls.name.member(nir.Sig.Generated(s"python_${pythonName}_dispatch"))
+
+    private def pythonOverloadCallbackName(cls: linker.Class, pythonName: String, method: linker.Method): nir.Global.Member =
+      cls.name.member(nir.Sig.Generated(s"python_${pythonName}_overload_${method.name.sig.mangle}"))
+
+    private def pythonCallbackForTarget(
+        safeTarget: nir.Defn.Define,
+        callbackName: nir.Global.Member
+    )(implicit meta: Metadata): nir.Defn.Define = {
+      import nir._
+
+      implicit val pos: nir.SourcePosition = safeTarget.pos
+      implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
+
+      implicit val fresh: nir.Fresh = nir.Fresh()
+
+      val methodTy = safeTarget.ty
+      val methodArgTypes = methodTy.args
+
+      require(methodArgTypes.nonEmpty, s"Expected an instance method with a receiver: ${safeTarget.name}")
+
+      val receiverTy = methodArgTypes.head
+      val paramTypes = methodArgTypes.tail
+      val resultTy = methodTy.ret
+
+      /*
+      * CPython PyCFunction / METH_VARARGS:
+      * PyObject *callback(PyObject *self, PyObject *args)
+      */
+      val callbackTy = Type.Function(Seq(Type.Ptr, Type.Ptr), Type.Ptr)
+
+      val entryLabel = fresh()
+      val failureLabel = fresh()
+
+      // Each argument gets a block; the last block invokes the Scala method.
+      val argLabels = (0 to paramTypes.length).map(_ => fresh())
+      val resultLabel = fresh()
+
+      val self = Val.Local(fresh(), Type.Ptr)
+      val pyArgs = Val.Local(fresh(), Type.Ptr)
+
+      val insts = mutable.ArrayBuffer.empty[Inst]
+
+      def emit(op: Op): Val.Local = {
+        val id = fresh()
+        insts += Inst.Let(id, op, Next.None)
+        Val.Local(id, op.resty)
+      }
+
+      def cCall(decl: Defn.Declare, args: Seq[Val]): Val.Local =
+        emit(Op.Call(decl.ty, Val.Global(decl.name, Type.Ptr), args))
+
+      def branchToFailureIfPythonError(nextLabel: Local): Unit = {
+        val error = cCall(PyErrOccurredDecl, Seq.empty)
+        val noError = emit(Op.Comp(Comp.Ieq, Type.Ptr, error, Val.Null))
+
+        insts += Inst.If(noError, Next.Label(nextLabel, Nil), Next.Label(failureLabel, Nil))
+      }
+
+      /*
+      * Python object -> NIR parameter.
+      *
+      * This deliberately supports scalar types first.
+      */
+      def pythonArgument(item: Val, expected: Type): Val = expected match {
+        case Type.Bool =>
+          val truth = cCall(PyObjectIsTrueDecl, Seq(item))
+          emit(Op.Comp(Comp.Ine, Type.Int, truth, Val.Int(0)))
+
+        case Type.Byte | Type.Short | Type.Char | Type.Int =>
+          val wide = cCall(PyLongAsLongLongDecl, Seq(item))
+          emit(Op.Conv(Conv.Trunc, expected, wide))
+
+        case Type.Long =>
+          cCall(PyLongAsLongLongDecl, Seq(item))
+
+        case Type.Float =>
+          val doubleValue = cCall(PyFloatAsDoubleDecl, Seq(item))
+          emit(Op.Conv(Conv.Fptrunc, Type.Float, doubleValue))
+
+        case Type.Double =>
+          cCall(PyFloatAsDoubleDecl, Seq(item))
+
+        case Type.Size =>
+          cCall(PyLongAsSsizeDecl, Seq(item))
+
+        case Type.Ptr =>
+          cCall(PyLongAsVoidPtrDecl, Seq(item))
+
+        case knownSizeThing: Type if knownSizeThing.hasKnownSize => item
+
+        case ref: Type.RefKind =>
+          /*
+          * Only safe when `item` is already an instance of the
+          * corresponding Scala Native class/type.
+          *
+          * Do not use this cast for ordinary Python built-ins such
+          * as Python int or str.
+          */
+          val ret = emit(Op.Conv(Conv.Bitcast, ref, item))
+          cCall(PyXIncRefDecl, Seq(ret))
+          ret
+
+        case nothing if Type.isNothing(nothing) =>
+            item
+
+        case other =>
+            throw new UnsupportedOperationException(s"Unsupported Python callback parameter type: $other")
+      }
+
+      /*
+      * Scala result -> a new Python reference.
+      */
+      def pythonReturnValue(result: Val): Val = resultTy match {
+        case Type.Unit =>
+          cCall(PyNoneDecl, Seq.empty)
+
+        case Type.Bool =>
+          val asInt = emit(Op.Conv(Conv.Zext, Type.Int,result))
+          cCall(PyBoolFromIntDecl, Seq(asInt))
+
+        case Type.Byte | Type.Short | Type.Int =>
+          val asLongLong = emit(Op.Conv(Conv.Sext, Type.Long, result))
+          cCall(PyLongFromLongLongDecl, Seq(asLongLong))
+
+        case Type.Char =>
+          val asLongLong = emit(Op.Conv(Conv.Zext, Type.Long, result))
+          cCall(PyLongFromLongLongDecl, Seq(asLongLong))
+
+        case Type.Long =>
+          cCall(PyLongFromLongLongDecl, Seq(result))
+
+        case Type.Float =>
+          val asDouble = emit(Op.Conv(Conv.Fpext, Type.Double, result))
+          cCall(PyFloatFromDoubleDecl, Seq(asDouble))
+
+        case Type.Double =>
+          cCall(PyFloatFromDoubleDecl, Seq(result))
+
+        case Type.Size =>
+          cCall(PyLongFromSsizeDecl, Seq(result))
+
+        case Type.Ptr =>
+          cCall(PyLongFromVoidPtrDecl, Seq(result))
+
+        case ref: Type.RefKind =>
+          val ptr =
+            if (result.ty == Type.Ptr) result
+            else emit(Op.Conv(Conv.Bitcast, Type.Ptr, result))
+
+          cCall(UnboxToPythonDecl, Seq(ptr))
+
+        case nothing if Type.isNothing(nothing) =>
+          val ptr = emit(Op.Conv(Conv.Bitcast, Type.Ptr, result))
+          cCall(UnboxToPythonDecl, Seq(ptr))
+
+        case other =>
+            throw new UnsupportedOperationException(s"Unsupported Python callback return type: $other")
+      }
+
+      insts += Inst.Label(entryLabel, Seq(self, pyArgs))
+
+      /*
+      * Validate exact arity before indexing the tuple.
+      *
+      * Failure means the C helper has already set Python's
+      * error indicator.
+      */
+      val arityStatus = cCall(PyCheckArgCountDecl, Seq(pyArgs, Val.Size(paramTypes.length.toLong)))
+      val arityOK = emit(Op.Comp(Comp.Ieq, Type.Int, arityStatus, Val.Int(0)))
+
+      insts += Inst.If(arityOK, Next.Label(argLabels.head, Nil), Next.Label(failureLabel, Nil))
+
+      val convertedArgs = mutable.ArrayBuffer.empty[Val]
+
+      /*
+      * Convert each argument separately. If a conversion sets
+      * the Python error indicator, jump directly to failure.
+      */
+      for (i <- paramTypes.indices) {
+        insts += Inst.Label(argLabels(i), Nil)
+
+        val item = cCall(PyTupleGetItemDecl, Seq(pyArgs, Val.Size(i.toLong)))
+        val converted = pythonArgument(item, paramTypes(i))
+
+        convertedArgs += converted
+
+        branchToFailureIfPythonError(argLabels(i + 1))
+      }
+
+      /*
+      * The last argument block flows here.
+      * `self` is the receiver; the method signature includes it
+      * as its first NIR argument.
+      */
+      insts += Inst.Label(argLabels(paramTypes.length), Nil)
+
+      // val receiver =
+      //   if (receiverTy == Type.Ptr) self
+      //   else emit(Op.Conv(Conv.Bitcast, receiverTy, self))
+
+      val receiver = self
+
+      val callArgs = receiver +: convertedArgs.toSeq
+
+      val result = emit(Op.Call(safeTarget.ty, Val.Global(safeTarget.name, Type.Ptr), callArgs))
+
+      /*
+      * The safe sibling catches Scala Throwables and sets Python's
+      * error indicator. Do not attempt to convert its failure
+      * sentinel into a normal Python result.
+      */
+      branchToFailureIfPythonError(resultLabel)
+      insts += Inst.Label(resultLabel, Nil)
+
+      val pyResult = pythonReturnValue(result)
+      insts += Inst.Ret(pyResult)
+
+      /*
+      * All paths reaching this label must already have a Python
+      * exception set: wrong arity, bad conversion, or a Scala error
+      * translated by the exception-safe sibling.
+      */
+      insts += Inst.Label(failureLabel, Nil)
+      insts += Inst.Ret(Val.Null)
+
+      Defn.Define(Attrs.None, callbackName, callbackTy, insts.toSeq)
+    }
+
+    private def pythonArity(method: linker.Method): Int = {
+      def arityOf(sig: nir.Sig): Int =
+        sig.unmangled match {
+          case nir.Sig.Method(_, types, _) =>
+            require(types.nonEmpty, s"Missing return type in signature: ${sig.show}")
+            types.length - 1
+
+          case nir.Sig.Proxy(_, types) =>
+            require(types.nonEmpty, s"Missing return type in signature: ${sig.show}")
+            types.length - 1
+
+          case nir.Sig.Duplicate(original, _) =>
+            arityOf(original)
+
+          case other =>
+            throw new IllegalArgumentException(s"Unsupported Python overload signature: $other")
+        }
+
+      arityOf(method.name.sig)
+    }
+
+    private lazy val definesByName : Map[nir.Global.Member, nir.Defn.Define] =
+      defns.collect {
+        case d: nir.Defn.Define => d.name -> d
+      }.toMap
+
+    private def genPythonSlots(cls: linker.Class): Unit = {
+      // println(s"Searching methods for ${cls.name.id}")
+      val methods = pythonMethodsFor(cls)
+
+      val entries: Seq[nir.Val] =
+        methods.flatMap { case (pythonName, overloads) =>
+          val concrete = overloads.filter(_.isConcrete)
+
+          if (concrete.isEmpty) {
+            Seq.empty
+          } else {
+            buf ++= pythonOverloadDispatcherFor(cls, pythonName, concrete)
+
+            Seq(methodDefValue(pythonName, pythonCallbackName(cls, pythonName), 1 /* METH_VARARGS */))
+          }
+        } :+ PyMethodDefTerminator
+
+      val fields = pythonFieldsFor(cls)
+
+      val fieldEntries: Seq[nir.Val] =
+        fields.flatMap { case (pythonName, fields) =>
+            fields.map(field => pythonFieldValue(pythonName, field.index, field.ty match {
+            	case Bool => FIELD_TY_BOOL
+            	case Size | Type.Char | Type.Byte | Type.Short | Type.Int | Type.Long | Int128 => FIELD_TY_LONG
+            	case Type.Float | Type.Double => FIELD_TY_FLOAT
+            	case _ => FIELD_TY_REF
+            }, if(field.attrs.isFinal || field.isConst) { FIELD_FLAG_CONST } else { 0 }))
+        } :+ PyFieldTerminator
+
+      if (!buf.exists(_.name == PyTupleSizeDecl.name))
+        buf += PyTupleSizeDecl
+
+      if (!buf.exists(_.name == PythonNoMatchingOverloadDecl.name))
+        buf += PythonNoMatchingOverloadDecl
+
+      val methodArrayName = pyMethodDefsName(cls)
+      val methodArrayTy = nir.Type.ArrayValue(PyMethodDefTy, entries.length)
+
+      val fieldsName = pyFieldsName(cls)
+      val fieldsTy = nir.Type.ArrayValue(PyFieldTy, fieldEntries.length)
+
+      buf += nir.Defn.Const(
+        nir.Attrs.None,
+        methodArrayName,
+        methodArrayTy,
+        nir.Val.ArrayValue(PyMethodDefTy, entries)
+      )(cls.position)
+
+      buf += nir.Defn.Const(
+        nir.Attrs.None,
+        fieldsName,
+        fieldsTy,
+        nir.Val.ArrayValue(PyFieldTy, fieldEntries)
+      )(cls.position)
+
+      // PySlots contains one pointer: methods.
+      val slotsValue = nir.Val.StructValue(
+          Seq(
+              nir.Val.Global(methodArrayName, nir.Type.Ptr),
+              nir.Val.Null,
+              nir.Val.Null,
+              nir.Val.Global(fieldsName, nir.Type.Ptr)
+          )
       )
+      buf += nir.Defn.Var(nir.Attrs.None, pySlotsName(cls), PySlotsTy, slotsValue)(cls.position)
+    }
+
+    def computeSpecificity(method: linker.Method): Int = {
+        method.ty.args.map(_ match {
+           	case Bool => 100
+           	case Type.Char => 99
+           	case Type.Byte => 98
+           	case Type.Short => 97
+           	case Type.Int => 96
+           	case Type.Long => 95
+           	case Ptr => 94
+           	case Size => 93
+           	case Int128 => 92
+           	case Type.Float => 91
+           	case Type.Double => 90
+            // case Type.Ref(r, e, n) if r.id => 0
+            case nir.Type.Ref(name, _, _) if name.id == "java.lang.Object" => 0
+           	case other => 1
+        }).sum
+    }
+
+    sealed trait RuntimeTypeCheck
+    case class PyTypeCheck(decl: nir.Defn.Declare) extends RuntimeTypeCheck
+    case class LongRange(min: Long, max: Long) extends RuntimeTypeCheck
+    case class RttiCheck(rtti: nir.Val.Global) extends RuntimeTypeCheck
+
+    private def pythonPredicateFor(tpe: nir.Type): Option[Seq[RuntimeTypeCheck]] = tpe match {
+      case nir.Type.Bool =>
+        Some(Seq(PyTypeCheck(PyBoolCheckDecl)))
+
+      case nir.Type.Byte | nir.Type.Short | nir.Type.Int | nir.Type.Long | nir.Type.Size =>
+        Some(Seq(PyTypeCheck(PyLongCheckDecl), tpe match {
+        	case Type.Byte => LongRange(Byte.MinValue, Byte.MaxValue)
+        	case Type.Short => LongRange(Short.MinValue, Short.MaxValue)
+        	case Type.Int => LongRange(Int.MinValue, Int.MaxValue)
+        	case Type.Long => LongRange(Long.MinValue, Long.MaxValue)
+            case Type.Size => LongRange(Long.MinValue, Long.MaxValue)
+            case _ => unreachable
+        }))
+
+      case nir.Type.Float | nir.Type.Double =>
+        Some(Seq(PyTypeCheck(PyFloatCheckDecl)))
+
+      case nir.Type.Char =>
+        Some(Seq(PyTypeCheck(PyLongCheckDecl))) // Assumes Char is passed as an integer code unit.
+
+      case nir.Type.Ref(name, _, _)
+          if name.id == "java.lang.String" =>
+        Some(Seq(PyTypeCheck(PyUnicodeCheckDecl)))
+
+      case nir.Type.Ref(name, _, _)
+          if name.id == "java.lang.Boolean" =>
+        Some(Seq(PyTypeCheck(PyBoolCheckDecl)))
+
+      case nir.Type.Ref(name, _, _)
+          if Set("java.lang.Byte", "java.lang.Short", "java.lang.Integer", "java.lang.Long").contains(name.id) =>
+        Some(Seq(PyTypeCheck(PyLongCheckDecl)))
+
+      case nir.Type.Ref(name, _, _)
+          if Set("java.lang.Float", "java.lang.Double").contains(name.id) =>
+        Some(Seq(PyTypeCheck(PyFloatCheckDecl)))
+
+      // scala.Any / java.lang.Object accepts any Python object.
+      case nir.Type.Ref(name, _, _) if name.id == "java.lang.Object" =>
+        None
+
+      case nir.Type.Ref(name, _, _) =>
+        // val x = meta.rtti(name.id).const
+        meta.classes.find(cls => cls.name == name) match {
+        	case Some(value) => {
+              val rtti = meta.rtti(value).const
+              Some(Seq(RttiCheck(rtti)))
+            }
+        	case None => {
+              // println(s" [!!!] Couldn't find class ${name.id}")
+              None
+            }
+        }
+
+      case nir.Type.Array(ty, nullable) =>
+        None
+
+      case other =>
+        // println(s"Python overload dispatch does not yet support parameter type ${other.show}")
+        None
+        // throw new UnsupportedOperationException(
+        //   s"Python overload dispatch does not yet support parameter type ${other.show}"
+        // )
+    }
+
+    private def pythonOverloadDispatcherFor(
+        cls: linker.Class,
+        pythonName: String,
+        overloads: Seq[linker.Method]
+    )(implicit meta: Metadata): Seq[nir.Defn.Define] = {
+
+      val concreteOverloads =
+        overloads
+          .filter(_.isConcrete)
+          .sortBy(m => (pythonArity(m), -computeSpecificity(m), m.name.sig.mangle))
+
+      if (concreteOverloads.isEmpty)
+        throw new IllegalArgumentException(
+          s"No concrete Scala overloads for ${cls.name}.$pythonName"
+        )
+
+      val arities = concreteOverloads.map(m => m -> pythonArity(m))
+
+      val callbackTy = nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr), nir.Type.Ptr)
+
+      // Resolve linker metadata to the original NIR definitions.
+      val callbacks = arities.map { case (method, arity) =>
+        val target =
+          definesByName.getOrElse(
+            method.name,
+            throw new IllegalStateException(s"No NIR definition found for ${method.name}")
+          )
+
+        val callbackName = pythonOverloadCallbackName(cls, pythonName, method)
+        val callbackDef = pythonCallbackForTarget(target, callbackName)
+
+        (arity, callbackName, callbackDef, method)
+      }
+
+      implicit val fresh: nir.Fresh = nir.Fresh()
+
+      val entry = fresh()
+      val noMatch = fresh()
+
+      val self = nir.Val.Local(fresh(), nir.Type.Ptr)
+      val args = nir.Val.Local(fresh(), nir.Type.Ptr)
+      val argc = nir.Val.Local(fresh(), nir.Type.Size)
+
+      val insts = mutable.ArrayBuffer.empty[nir.Inst]
+
+      // CPython METH_VARARGS entry point: (self, args_tuple) -> PyObject*.
+      insts += nir.Inst.Label(entry, Seq(self, args))
+
+      insts += nir.Inst.Let(
+        argc.id,
+        nir.Op.Call(PyTupleSizeSig, nir.Val.Global(PyTupleSizeName, nir.Type.Ptr), Seq(args)),
+        nir.Next.None
+      )
+
+      def cCall(decl: nir.Defn.Declare, args: Seq[nir.Val]): nir.Val.Local = {
+        val call = nir.Op.Call(decl.ty, nir.Val.Global(decl.name, nir.Type.Ptr), args)
+        val result = nir.Val.Local(fresh(), call.resty)
+        insts += nir.Inst.Let(result.id, call, nir.Next.None)
+        result
+      }
+
+      def emitPythonPredicate(arg: nir.Val.Local, predicateDecl: nir.Defn.Declare): nir.Val = {
+        val raw = cCall(predicateDecl, Seq(arg))
+
+        // Turn the C int result into an NIR Bool.
+        val condition = nir.Val.Local(fresh(), nir.Type.Bool)
+
+        insts += nir.Inst.Let(
+          condition.id,
+          nir.Op.Comp(nir.Comp.Ine, nir.Type.Int, raw, nir.Val.Int(0)),
+          nir.Next.None
+        )
+
+        condition
+      }
+
+      callbacks.zipWithIndex.foreach { case ((arity, callbackName, _, method), index) =>
+        val selected = fresh()
+        val isLast = index == callbacks.length - 1
+        val next = if (isLast) noMatch else fresh()
+
+        val condition = nir.Val.Local(fresh(), nir.Type.Bool)
+
+        insts += nir.Inst.Let(
+          condition.id,
+          nir.Op.Comp(nir.Comp.Ieq, nir.Type.Size, argc, nir.Val.Size(arity.toLong)),
+          nir.Next.None
+        )
+
+        // println(s"Creating ${callbackName.show} (${method.ty.args.map(p => p.show).mkString(", ")})")
+
+        val checks =
+          method.ty.args.zipWithIndex.flatMap { case (tpe, argIndex) =>
+            pythonPredicateFor(tpe).map(argIndex -> _)
+          }.filter(_._1 != 0)
+
+        if(checks.isEmpty) {
+            insts += nir.Inst.If(condition, nir.Next(selected), nir.Next(next))
+        } else {
+            val invoke = fresh()
+
+            insts += nir.Inst.If(condition, nir.Next(invoke), nir.Next(next))
+
+            insts += nir.Inst.Label(invoke, Seq.empty)
+
+            // val checksContainSelf = checks.exists(_._1 == 0)
+
+            checks.zipWithIndex.foreach { case ((argIndex, predicates), checkIndex) =>
+              // val arg = if (argIndex == 0) {
+              //     self
+              // } else {
+              //     cCall(PyTupleGetItemDecl, Seq(args, nir.Val.Size((argIndex - 1).toLong)))
+              // }
+
+              if(argIndex != 0) {
+                  // println(s"foxfox: ${argIndex}, (${(argIndex - 1).toLong})")
+                  val arg = cCall(PyTupleGetItemDecl, Seq(args, nir.Val.Size((argIndex - 1).toLong)))
+
+                  predicates.zipWithIndex.foreach { case (predicate, predicateIndex) =>
+                      val isLastCheck = checkIndex == checks.length - 1 && predicateIndex == predicates.length - 1
+                      val pass = if (isLastCheck) selected else fresh()
+
+                      predicate match {
+                          case PyTypeCheck(predicateDecl) =>
+                              // println(s"  ${argIndex}: ${predicateDecl.show} (idx: ${checkIndex})")
+                              val matches = emitPythonPredicate(arg, predicateDecl)
+
+                              insts += nir.Inst.If(matches, nir.Next(pass), nir.Next(next))
+                          case LongRange(min, max) =>
+                              val raw = cCall(PyLongAsLongLongDecl, Seq(arg))
+
+                              // Turn the C int result into an NIR Bool.
+                              val minCondition = nir.Val.Local(fresh(), nir.Type.Bool)
+                              val maxCondition = nir.Val.Local(fresh(), nir.Type.Bool)
+                              val condition = nir.Val.Local(fresh(), nir.Type.Bool)
+
+                              insts += nir.Inst.Let(
+                                minCondition.id,
+                                nir.Op.Comp(nir.Comp.Sge, nir.Type.Int, raw, nir.Val.Long(min)),
+                                nir.Next.None
+                              )
+
+                              insts += nir.Inst.Let(
+                                maxCondition.id,
+                                nir.Op.Comp(nir.Comp.Sle, nir.Type.Int, raw, nir.Val.Long(max)),
+                                nir.Next.None
+                              )
+
+                              insts += nir.Inst.Let(
+                                condition.id,
+                                nir.Op.Bin(nir.Bin.And, nir.Type.Bool, minCondition, maxCondition),
+                                nir.Next.None
+                              )
+
+                              insts += nir.Inst.If(condition, nir.Next(pass), nir.Next(next))
+                          case RttiCheck(rtti) =>
+                              val raw = cCall(CheckObjectTypeDecl, Seq(arg, rtti))
+
+                              val condition = nir.Val.Local(fresh(), nir.Type.Bool)
+
+                              insts += nir.Inst.Let(
+                                condition.id,
+                                nir.Op.Comp(nir.Comp.Ine, nir.Type.Int, raw, nir.Val.Int(0)),
+                                nir.Next.None
+                              )
+
+                              insts += nir.Inst.If(condition, nir.Next(pass), nir.Next(next))
+                      }
+
+                      if (!isLastCheck)
+                        insts += nir.Inst.Label(pass, Seq.empty)
+                  }
+              }
+
+            }
+        }
+
+        insts += nir.Inst.Label(selected, Seq.empty)
+
+        val result = nir.Val.Local(fresh(), nir.Type.Ptr)
+
+        insts += nir.Inst.Let(
+          result.id,
+          nir.Op.Call(callbackTy, nir.Val.Global(callbackName, nir.Type.Ptr), Seq(self, args)),
+          nir.Next.None
+        )
+
+        insts += nir.Inst.Ret(result)
+
+        if (!isLast)
+          insts += nir.Inst.Label(next, Seq.empty)
+      }
+
+      // No overload matched: return NULL with a Python TypeError set.
+      insts += nir.Inst.Label(noMatch, Seq.empty)
+
+      val errorResult = nir.Val.Local(fresh(), nir.Type.Ptr)
+
+      insts += nir.Inst.Let(
+        errorResult.id,
+        nir.Op.Call(
+          PythonNoMatchingOverloadSig,
+          nir.Val.Global(PythonNoMatchingOverloadName, nir.Type.Ptr),
+          Seq.empty
+        ),
+        nir.Next.None
+      )
+
+      insts += nir.Inst.Ret(errorResult)
+
+      val dispatcher =
+        nir.Defn.Define(nir.Attrs.None, pythonCallbackName(cls, pythonName), callbackTy, insts.toSeq)
+
+      callbacks.map(_._3) :+ dispatcher
+    }
+
 
     private def constantModules: Seq[Class] =
       meta.classes.filter { cls =>
@@ -151,6 +1050,8 @@ private[codegen] object Generate {
 
     def genClassMetadata(): Unit = {
       meta.classes.foreach { cls =>
+        genPythonSlots(cls)
+
         val rtti = meta.rtti(cls)
         val pos = cls.position
         buf += nir.Defn.Var(nir.Attrs.None, rtti.name, rtti.struct, rtti.value)(pos)
@@ -336,14 +1237,11 @@ private[codegen] object Generate {
           val alloc = nir.Val.Local(fresh(), clsTy)
 
           if (cls.isConstantModule) {
-            val pyRefCnt = nir.Val.Size(1)
-            val pyRtti = nir.Val.Null
-
             val moduleTyName = name.member(nir.Sig.Generated("type"))
             val moduleTyVal = nir.Val.Global(moduleTyName, nir.Type.Ptr)
             val instanceName = name.member(nir.Sig.Generated("instance"))
             val instanceVal = nir.Val.StructValue(
-              meta.defaultPythonHeaderVals.toList ::: moduleTyVal :: meta.lockWordVals
+              meta.pyImmortalHeader.toList ::: moduleTyVal :: meta.lockWordVals
             )
             // Needs to be defined as var, const does not allow to modify lock-word field
             val instanceDefn = nir.Defn.Var(
@@ -656,6 +1554,11 @@ private[codegen] object Generate {
     val PySetTypeDecl = nir.Defn.Declare(nir.Attrs.None, PySetTypeName, PySetTypeSig)
     val PySetType = nir.Val.Global(PySetTypeDecl.name, nir.Type.Ptr)
 
+    val CheckObjectTypeSig = nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr), nir.Type.Int)
+    val CheckObjectTypeName = extern("scalanative_checkObjectType")
+    val CheckObjectTypeDecl = nir.Defn.Declare(nir.Attrs.None, CheckObjectTypeName, CheckObjectTypeSig)
+    val CheckObjectType = nir.Val.Global(CheckObjectTypeDecl.name, nir.Type.Ptr)
+
     val moduleArrayName = extern("__modules")
     val moduleArraySizeName = extern("__modules_size")
     val objectArrayIdName = extern("__object_array_id")
@@ -669,7 +1572,7 @@ private[codegen] object Generate {
     val arrayIdsMinName = extern("__array_ids_min")
     val arrayIdsMaxName = extern("__array_ids_max")
 
-    private def extern(id: String): nir.Global.Member =
+    def extern(id: String): nir.Global.Member =
       nir.Global.Member(nir.Global.Top("__"), nir.Sig.Extern(id))
   }
 
@@ -686,4 +1589,88 @@ private[codegen] object Generate {
       JavaThreadUEH
     )
   }
+
+  private object PythonHelper {
+
+    private def cFunction(name: String, args: Seq[nir.Type], ret: nir.Type): nir.Defn.Declare =
+      nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), extern(name), nir.Type.Function(args, ret))
+
+    private def cFunction(name: String, sig: nir.Type.Function): nir.Defn.Declare =
+      nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), extern(name), sig)
+
+    val PyTupleGetItemSig = nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Size), nir.Type.Ptr)
+    val PyTupleGetItemDecl = cFunction("PyTuple_GetItem", PyTupleGetItemSig)
+
+    val PyErrOccurredSig = nir.Type.Function(Seq.empty, nir.Type.Ptr)
+    val PyErrOccurredDecl = cFunction("PyErr_Occurred", PyErrOccurredSig)
+
+    val PyLongAsLongLongSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Long)
+    val PyLongAsLongLongDecl = cFunction("PyLong_AsLongLong", PyLongAsLongLongSig)
+
+    val PyFloatAsDoubleSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Double)
+    val PyFloatAsDoubleDecl = cFunction("PyFloat_AsDouble", PyFloatAsDoubleSig)
+
+    val PyObjectIsTrueSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Int)
+    val PyObjectIsTrueDecl = cFunction("PyObject_IsTrue", PyObjectIsTrueSig)
+
+    val PyLongFromLongLongSig = nir.Type.Function(Seq(nir.Type.Long), nir.Type.Ptr)
+    val PyLongFromLongLongDecl = cFunction("PyLong_FromLongLong", PyLongFromLongLongSig)
+
+    val PyLongFromSsizeSig = nir.Type.Function(Seq(nir.Type.Size), nir.Type.Ptr)
+    val PyLongFromSsizeDecl = cFunction("PyLong_FromSsize_t", PyLongFromSsizeSig)
+
+    val PyLongFromVoidPtrSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr)
+    val PyLongFromVoidPtrDecl = cFunction("PyLong_FromVoidPtr", PyLongFromVoidPtrSig)
+
+    val PyFloatFromDoubleSig = nir.Type.Function(Seq(nir.Type.Double), nir.Type.Ptr)
+    val PyFloatFromDoubleDecl = cFunction("PyFloat_FromDouble", PyFloatFromDoubleSig)
+
+
+
+    val PyBoolCheckSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Int)
+    val PyBoolCheckDecl = cFunction("PyBool_Check_fn", PyBoolCheckSig)
+
+    val PyLongCheckSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Int)
+    val PyLongCheckDecl = cFunction("PyLong_Check_fn", PyLongCheckSig)
+
+    val PyFloatCheckSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Int)
+    val PyFloatCheckDecl = cFunction("PyFloat_Check_fn", PyFloatCheckSig)
+
+    val PyUnicodeCheckSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Int)
+    val PyUnicodeCheckDecl = cFunction("PyUnicode_Check_fn", PyUnicodeCheckSig)
+
+
+    val PyBoolFromIntSig = nir.Type.Function(Seq(nir.Type.Int), nir.Type.Ptr)
+    val PyBoolFromIntDecl = cFunction("scalanative_python_bool", PyBoolFromIntSig)
+
+    val PyNoneSig = nir.Type.Function(Seq.empty, nir.Type.Ptr)
+    val PyNoneDecl = cFunction("scalanative_python_none", PyNoneSig)
+
+    val PyCheckArgCountSig = nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Size), nir.Type.Int)
+    val PyCheckArgCountDecl = nir.Defn.Declare(nir.Attrs.None, extern("scalanative_py_check_arg_count"), PyCheckArgCountSig)
+    val PyCheckArgCount = nir.Val.Global(PyCheckArgCountDecl.name, nir.Type.Ptr)
+
+    val UnboxToPythonSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr)
+    val UnboxToPythonDecl = nir.Defn.Declare(nir.Attrs.None, extern("scalanative_unboxToPython"), UnboxToPythonSig)
+    val UnboxToPython = nir.Val.Global(UnboxToPythonDecl.name, nir.Type.Ptr)
+
+    val PyLongAsSsizeSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Size)
+    val PyLongAsSsizeDecl = cFunction("PyLong_AsSsize_t", PyLongAsSsizeSig)
+
+    val PyLongAsVoidPtrSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr)
+    val PyLongAsVoidPtrDecl = cFunction("PyLong_AsVoidPtr", PyLongAsVoidPtrSig)
+
+    val PyTupleSizeName = extern("PyTuple_Size")
+    val PyTupleSizeSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Size)
+    val PyTupleSizeDecl = nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PyTupleSizeName, PyTupleSizeSig)
+
+    val PyXIncRefName = extern("Py_IncRef")
+    val PyXIncRefSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+    val PyXIncRefDecl = nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PyXIncRefName, PyXIncRefSig)
+
+    val PythonNoMatchingOverloadName = extern("scalanative_python_no_matching_overload")
+    val PythonNoMatchingOverloadSig = nir.Type.Function(Seq.empty, nir.Type.Ptr)
+    val PythonNoMatchingOverloadDecl = nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PythonNoMatchingOverloadName, PythonNoMatchingOverloadSig)
+  }
+
 }
