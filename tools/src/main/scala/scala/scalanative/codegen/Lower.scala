@@ -266,7 +266,7 @@ private[scalanative] object Lower {
         .zipWithIndex
         .toMap
       var currentBlockPosition = labelPositions(firstLabel)
-      var currentInstructionIndex = 1
+      var currentInstructionIndex = 0
 
       genThisValueNullGuardIfUsed(
         currentDefn.get,
@@ -290,32 +290,243 @@ private[scalanative] object Lower {
         }
       }
 
+
+      def edgeDestination(next: nir.Next): nir.Next =
+        next match {
+          case nir.Next.Case(_, inner) =>
+            edgeDestination(inner)
+          case other =>
+            other
+        }
+
+      def redirectTerminal(
+          next: nir.Next,
+          trampoline: nir.Local
+      )(implicit pos: nir.SourcePosition): nir.Next =
+        next match {
+          case nir.Next.Case(value, inner) =>
+            nir.Next.Case(
+              genVal(buf, value),
+              redirectTerminal(inner, trampoline)
+            )
+
+          case nir.Next.Label(_, _) =>
+            nir.Next.Label(trampoline, Seq.empty)
+
+          case other =>
+            other
+        }
+
+      def rewriteNext(
+          next: nir.Next,
+          redirects: Map[nir.Next, nir.Local]
+      )(implicit pos: nir.SourcePosition): nir.Next =
+        redirects.get(next) match {
+          case Some(trampoline) =>
+            redirectTerminal(next, trampoline)
+
+          case None =>
+            next match {
+              case nir.Next.Case(value, inner) =>
+                nir.Next.Case(
+                  genVal(buf, value),
+                  rewriteNext(inner, redirects)
+                )
+
+              case nir.Next.Unwind(exc, inner) =>
+                nir.Next.Unwind(exc, rewriteNext(inner, redirects))
+
+              case nir.Next.Label(target, args) =>
+                nir.Next.Label(target, args.map(genVal(buf, _)))
+
+              case other =>
+                other
+            }
+        }
+
+      def createEdgeTrampolines(
+          point: PyRefCounting.ProgramPoint,
+          inst: nir.Inst
+      )(implicit pos: nir.SourcePosition): Map[nir.Next, nir.Local] = {
+        val redirects = mutable.Map.empty[nir.Next, nir.Local]
+
+        currentBlock.outEdges.foreach { edge =>
+          val edgePoint =
+            PyRefCounting.EdgePoint(point, edge.to.id, edge.next)
+
+          currentOwnershipPlan.get.onEdge.get(edgePoint).foreach { actions =>
+            if (!redirects.contains(edge.next)) {
+              val trampoline = fresh()
+
+              handlers.label(trampoline, Seq.empty)
+
+              emitOwnershipActions(
+                handlers,
+                actions
+              )(inst.pos, lastScopeId)
+
+              handlers.jump(
+                genNext(
+                  handlers,
+                  edgeDestination(edge.next)
+                )(inst.pos)
+              )
+
+              redirects(edge.next) = trampoline
+            }
+          }
+        }
+
+        redirects.toMap
+      }
+
+      def getOwnershipUnwindHandler(
+          next: nir.Next,
+          actions: Seq[PyRefCounting.Action]
+      )(implicit
+          pos: nir.SourcePosition,
+          scopeId: nir.ScopeId
+      ): Option[nir.Local] = {
+        if (actions.isEmpty) {
+          getUnwindHandler(next)
+        } else {
+          next match {
+            case nir.Next.Unwind(originalExc, _) =>
+              // The existing shared handler retains its normal exception handling.
+              val sharedHandler = getUnwindHandler(next).get
+
+              // Each throwing instruction gets a private cleanup handler.
+              val handler = fresh()
+              val handlerExc =
+                nir.Val.Local(fresh(), originalExc.ty)
+
+              handlers.label(handler, Seq(handlerExc))
+
+              emitOwnershipActions(handlers, actions)(pos, lastScopeId)
+
+              // Continue to the original shared handler after cleanup.
+              handlers.jump(
+                nir.Next.Label(sharedHandler, Seq(handlerExc))
+              )
+
+              Some(handler)
+
+            case nir.Next.None =>
+              None
+
+            case _ =>
+              getUnwindHandler(next)
+          }
+        }
+      }
+
+      def redirectThrowUnwind(
+          next: nir.Next,
+          handler: nir.Local
+      ): nir.Next =
+        next match {
+          case nir.Next.Unwind(exc, _) =>
+            nir.Next.Unwind(
+              exc,
+              nir.Next.Label(handler, Seq(exc))
+            )
+
+          case other =>
+            other
+        }
+
+
       insts.tail.foreach { inst =>
         val point = ownershipPoint
 
         inst match {
-          case inst @ nir.Inst.Let(n, op, unwind) =>
-            ScopedVar.scoped(
-              unwindHandler := getUnwindHandler(unwind)(inst.pos)
-            ) {
-              lastScopeId = inst.scopeId
+          // case inst @ nir.Inst.Let(n, op, unwind) =>
+          //   ScopedVar.scoped(
+          //     unwindHandler := getUnwindHandler(unwind)(inst.pos)
+          //   ) {
+          //     lastScopeId = inst.scopeId
 
+          //     emitActions(currentOwnershipPlan.get.before, point, inst)
+          //     genLet(buf, n, op)(inst.pos, lastScopeId)
+          //     emitActions(currentOwnershipPlan.get.after, point, inst)
+          //   }
+
+          // case inst @ nir.Inst.Throw(v, unwind) =>
+          //   ScopedVar.scoped(
+          //     unwindHandler := getUnwindHandler(unwind)(inst.pos)
+          //   ) {
+          //     genThrow(buf, v, unwind)(inst.pos, lastScopeId)
+          //   }
+
+          // case inst @ nir.Inst.Unreachable(unwind) =>
+          //   ScopedVar.scoped(
+          //     unwindHandler := getUnwindHandler(unwind)(inst.pos)
+          //   ) {
+          //     genUnreachable(buf)(inst.pos)
+          //   }
+
+          case inst @ nir.Inst.Let(n, op, unwind) =>
+            lastScopeId = inst.scopeId
+
+            val unwindActions =
+              currentOwnershipPlan.get.onUnwind.getOrElse(point, Seq.empty)
+
+            val handler =
+              getOwnershipUnwindHandler(unwind, unwindActions)(
+                inst.pos,
+                lastScopeId
+              )
+
+            ScopedVar.scoped(unwindHandler := handler) {
               emitActions(currentOwnershipPlan.get.before, point, inst)
               genLet(buf, n, op)(inst.pos, lastScopeId)
               emitActions(currentOwnershipPlan.get.after, point, inst)
             }
 
           case inst @ nir.Inst.Throw(v, unwind) =>
-            ScopedVar.scoped(
-              unwindHandler := getUnwindHandler(unwind)(inst.pos)
-            ) {
-              genThrow(buf, v, unwind)(inst.pos, lastScopeId)
+            val unwindActions =
+              currentOwnershipPlan.get.onUnwind.getOrElse(point, Seq.empty)
+
+            val handler =
+              getOwnershipUnwindHandler(unwind, unwindActions)(
+                inst.pos,
+                lastScopeId
+              )
+
+            // An uncaught explicit throw has no handler to run cleanup in.
+            // Its cleanup must therefore happen before initiating the throw.
+            if (unwind == nir.Next.None) {
+              emitOwnershipActions(buf, unwindActions)(inst.pos, lastScopeId)
+            }
+
+            val effectiveUnwind =
+              handler match {
+                case Some(handler) if unwindActions.nonEmpty =>
+                  redirectThrowUnwind(unwind, handler)
+                case _ =>
+                  unwind
+              }
+
+            ScopedVar.scoped(unwindHandler := handler) {
+              genThrow(buf, v, effectiveUnwind)(inst.pos, lastScopeId)
             }
 
           case inst @ nir.Inst.Unreachable(unwind) =>
-            ScopedVar.scoped(
-              unwindHandler := getUnwindHandler(unwind)(inst.pos)
-            ) {
+            val unwindActions =
+              currentOwnershipPlan.get.onUnwind.getOrElse(point, Seq.empty)
+
+            val handler =
+              getOwnershipUnwindHandler(unwind, unwindActions)(
+                inst.pos,
+                lastScopeId
+              )
+
+            // With no local handler, the slow path is terminal.
+            if (unwind == nir.Next.None) {
+              emitOwnershipActions(buf, unwindActions)(inst.pos, lastScopeId)
+            }
+
+            ScopedVar.scoped(unwindHandler := handler) {
               genUnreachable(buf)(inst.pos)
             }
 
@@ -343,16 +554,64 @@ private[scalanative] object Lower {
 
             buf += nir.Inst.Ret(retVal)
 
+          // case inst @ nir.Inst.Jump(next) =>
+          //   implicit val pos: nir.SourcePosition = inst.pos
+
+          //   next match {
+          //     case nir.Next.Label(target, _) if labelPositions(target) <= currentBlockPosition =>
+          //       genGCYieldpoint(buf)
+          //     case _ => ()
+          //   }
+
+          //   buf += nir.Inst.Jump(genNext(buf, next))
+
           case inst @ nir.Inst.Jump(next) =>
             implicit val pos: nir.SourcePosition = inst.pos
 
+            val redirects = createEdgeTrampolines(point, inst)
+
+            // Check the original destination: trampoline labels are not in labelPositions.
             next match {
               case nir.Next.Label(target, _) if labelPositions(target) <= currentBlockPosition =>
                 genGCYieldpoint(buf)
-              case _ => ()
+              case _ =>
+                ()
             }
 
-            buf += nir.Inst.Jump(genNext(buf, next))
+            buf += nir.Inst.Jump(rewriteNext(next, redirects))
+          
+          case inst @ nir.Inst.If(value, thenp, elsep) =>
+            implicit val pos: nir.SourcePosition = inst.pos
+
+            val redirects = createEdgeTrampolines(point, inst)
+
+            buf += nir.Inst.If(
+              genVal(buf, value),
+              rewriteNext(thenp, redirects),
+              rewriteNext(elsep, redirects)
+            )
+
+          case inst @ nir.Inst.Switch(value, default, cases) =>
+            implicit val pos: nir.SourcePosition = inst.pos
+
+            val redirects = createEdgeTrampolines(point, inst)
+
+            buf += nir.Inst.Switch(
+              genVal(buf, value),
+              rewriteNext(default, redirects),
+              cases.map(rewriteNext(_, redirects))
+            )
+
+          case inst @ nir.Inst.LinktimeIf(cond, thenp, elsep) =>
+            implicit val pos: nir.SourcePosition = inst.pos
+
+            val redirects = createEdgeTrampolines(point, inst)
+
+            buf += nir.Inst.LinktimeIf(
+              cond,
+              rewriteNext(thenp, redirects),
+              rewriteNext(elsep, redirects)
+            )
 
           case inst @ nir.Inst.Label(id, params) =>
             currentBlockPosition = labelPositions(id)
@@ -376,8 +635,12 @@ private[scalanative] object Lower {
             buf += inst
         }
 
+        // currentInstructionIndex =
+        //   if (inst.isInstanceOf[nir.Inst.Label]) 1
+        //   else currentInstructionIndex + 1
+
         currentInstructionIndex =
-          if (inst.isInstanceOf[nir.Inst.Label]) 1
+          if (inst.isInstanceOf[nir.Inst.Label]) 0
           else currentInstructionIndex + 1
       }
 
