@@ -2,14 +2,18 @@
 package scala.scalanative
 package codegen
 
-import scala.collection.mutable
+import sbt.util.ShowLines.ShowLinesOp
 
+import scala.collection.mutable
 import scala.scalanative.nir.InstructionBuilder
 import scala.scalanative.nir.Type.Ptr as rttiObj
+
 import scalanative.interflow.UseDef.eliminateDeadCode
 import scalanative.linker.*
-import scalanative.nir.ControlFlow.{Block, Graph}
-import scalanative.util.{ScopedVar, unsupported}
+import scalanative.nir.ControlFlow.Block
+import scalanative.nir.ControlFlow.Graph
+import scalanative.util.ScopedVar
+import scalanative.util.unsupported
 
 private[scalanative] object Lower {
 
@@ -262,6 +266,7 @@ private[scalanative] object Lower {
         .zipWithIndex
         .toMap
       var currentBlockPosition = labelPositions(firstLabel)
+      var currentInstructionIndex = 1
 
       genThisValueNullGuardIfUsed(
         currentDefn.get,
@@ -270,78 +275,110 @@ private[scalanative] object Lower {
       )
 
       implicit var lastScopeId: nir.ScopeId = nir.ScopeId.TopLevel
-      insts.tail.foreach {
-        case inst @ nir.Inst.Let(n, op, unwind) =>
-          ScopedVar.scoped(
-            unwindHandler := getUnwindHandler(unwind)(inst.pos)
-          ) {
-            lastScopeId = inst.scopeId
-            genLet(buf, n, op)(inst.pos, lastScopeId)
-          }
 
-        case inst @ nir.Inst.Throw(v, unwind) =>
-          ScopedVar.scoped(
-            unwindHandler := getUnwindHandler(unwind)(inst.pos)
-          ) {
-            genThrow(buf, v, unwind)(inst.pos, lastScopeId)
-          }
 
-        case inst @ nir.Inst.Unreachable(unwind) =>
-          ScopedVar.scoped(
-            unwindHandler := getUnwindHandler(unwind)(inst.pos)
-          ) {
-            genUnreachable(buf)(inst.pos)
-          }
+      def ownershipPoint: PyRefCounting.ProgramPoint =
+        PyRefCounting.ProgramPoint(currentBlock.id, currentInstructionIndex)
 
-        case inst @ nir.Inst.Ret(v) =>
-          implicit val pos: nir.SourcePosition = inst.pos
-          if (config.semanticsConfig.finalFields.isNone) () // no-op
-          else
-            currentDefn.get.name match {
-              case nir.Global.Member(ClassRef(cls), sig) if sig.isCtor && {
-                    (config.semanticsConfig.finalFields.isStrict && cls.hasFinalFields) ||
-                    (config.semanticsConfig.finalFields.isRelaxed && cls.hasFinalSafePublishFields)
-                  } =>
-                // Release memory fence after initialization of constructor with final fields
-                buf.fence(nir.MemoryOrder.Release)
-              case _ => () // no-op
+      def emitActions(
+          actions: Map[PyRefCounting.ProgramPoint, Seq[PyRefCounting.Action]],
+          point: PyRefCounting.ProgramPoint,
+          inst: nir.Inst
+      ): Unit = {
+        actions.get(point).foreach { actions =>
+          emitOwnershipActions(buf, actions)(inst.pos, lastScopeId)
+        }
+      }
+
+      insts.tail.foreach { inst =>
+        val point = ownershipPoint
+
+        inst match {
+          case inst @ nir.Inst.Let(n, op, unwind) =>
+            ScopedVar.scoped(
+              unwindHandler := getUnwindHandler(unwind)(inst.pos)
+            ) {
+              lastScopeId = inst.scopeId
+
+              emitActions(currentOwnershipPlan.get.before, point, inst)
+              genLet(buf, n, op)(inst.pos, lastScopeId)
+              emitActions(currentOwnershipPlan.get.after, point, inst)
             }
-          genGCYieldpoint(buf)
-          val retVal =
-            if (v.ty == nir.Type.Unit) optionallyBoxedUnit(v)
-            else genVal(buf, v)
-          buf += nir.Inst.Ret(retVal)
 
-        case inst @ nir.Inst.Jump(next) =>
-          implicit val pos: nir.SourcePosition = inst.pos
-          // Generate GC yield points before backward jumps, e.g. in loops
-          next match {
-            case nir.Next.Label(target, _) if labelPositions(target) <= currentBlockPosition =>
-              genGCYieldpoint(buf)
-            case _ => ()
-          }
-          buf += nir.Inst.Jump(genNext(buf, next))
-
-        case inst @ nir.Inst.Label(id, params) =>
-          currentBlockPosition = labelPositions(id)
-          currentBlock = currentDefnGraph.get.find
-            .get(id)
-            .getOrElse {
-              // Block is not reachable, it's not a part of control flow graph
-              val instIdx = insts.indexOf(inst)
-              val lastInstIdx =
-                insts.indexWhere(_.isInstanceOf[nir.Inst.Cf], from = instIdx)
-              Block(
-                id = id,
-                params = params,
-                insts = insts.slice(instIdx, lastInstIdx + 1),
-                isEntry = false
-              )(inst.pos)
+          case inst @ nir.Inst.Throw(v, unwind) =>
+            ScopedVar.scoped(
+              unwindHandler := getUnwindHandler(unwind)(inst.pos)
+            ) {
+              genThrow(buf, v, unwind)(inst.pos, lastScopeId)
             }
-          buf += inst
 
-        case inst =>
-          buf += inst
+          case inst @ nir.Inst.Unreachable(unwind) =>
+            ScopedVar.scoped(
+              unwindHandler := getUnwindHandler(unwind)(inst.pos)
+            ) {
+              genUnreachable(buf)(inst.pos)
+            }
+
+          case inst @ nir.Inst.Ret(v) =>
+            implicit val pos: nir.SourcePosition = inst.pos
+
+            emitActions(currentOwnershipPlan.get.onReturn, point, inst)
+
+            if (config.semanticsConfig.finalFields.isNone) ()
+            else
+              currentDefn.get.name match {
+                case nir.Global.Member(ClassRef(cls), sig) if sig.isCtor && {
+                      (config.semanticsConfig.finalFields.isStrict && cls.hasFinalFields) ||
+                      (config.semanticsConfig.finalFields.isRelaxed && cls.hasFinalSafePublishFields)
+                    } =>
+                  buf.fence(nir.MemoryOrder.Release)
+                case _ => ()
+              }
+
+            genGCYieldpoint(buf)
+
+            val retVal =
+              if (v.ty == nir.Type.Unit) optionallyBoxedUnit(v)
+              else genVal(buf, v)
+
+            buf += nir.Inst.Ret(retVal)
+
+          case inst @ nir.Inst.Jump(next) =>
+            implicit val pos: nir.SourcePosition = inst.pos
+
+            next match {
+              case nir.Next.Label(target, _) if labelPositions(target) <= currentBlockPosition =>
+                genGCYieldpoint(buf)
+              case _ => ()
+            }
+
+            buf += nir.Inst.Jump(genNext(buf, next))
+
+          case inst @ nir.Inst.Label(id, params) =>
+            currentBlockPosition = labelPositions(id)
+            currentBlock = currentDefnGraph.get.find
+              .get(id)
+              .getOrElse {
+                val instIdx = insts.indexOf(inst)
+                val lastInstIdx =
+                  insts.indexWhere(_.isInstanceOf[nir.Inst.Cf], from = instIdx)
+                Block(
+                  id = id,
+                  params = params,
+                  insts = insts.slice(instIdx, lastInstIdx + 1),
+                  isEntry = false
+                )(inst.pos)
+              }
+
+            buf += inst
+
+          case inst =>
+            buf += inst
+        }
+
+        currentInstructionIndex =
+          if (inst.isInstanceOf[nir.Inst.Label]) 1
+          else currentInstructionIndex + 1
       }
 
       locally {
@@ -779,7 +816,25 @@ private[scalanative] object Lower {
         if (field.attrs.isVolatile) nir.MemoryOrder.SeqCst
         else nir.MemoryOrder.Unordered
       val elem = genFieldElemOp(buf, genVal(buf, obj), name)
-      genStoreOp(buf, n, nir.Op.Store(ty, elem, value, Some(memoryOrder)))
+
+      if (PyRefCounting.isManaged(ty)) {
+        storeManagedReference(
+          buf,
+          value,
+          loadOld = {
+            val oldLocal = fresh()
+            genLoadOp(buf, oldLocal, nir.Op.Load(ty, elem, Some(memoryOrder)))
+            nir.Val.Local(oldLocal, ty)
+          },
+          storeNew = {
+            genStoreOp(buf, n, nir.Op.Store(ty, elem, value, Some(memoryOrder)))
+          }
+        )
+      } else {
+        genStoreOp(buf, n, nir.Op.Store(ty, elem, value, Some(memoryOrder)))
+      }
+
+      // genStoreOp(buf, n, nir.Op.Store(ty, elem, value, Some(memoryOrder)))
     }
 
     def genFieldOp(
@@ -976,6 +1031,28 @@ private[scalanative] object Lower {
         scopeId: nir.ScopeId
     ): Unit = {
       buf.call(Lower.PyXDecRefSig, Lower.PyXDecRef, Seq(genVal(buf, value)), nir.Next.None)
+    }
+
+    def storeManagedReference(
+        buf: nir.InstructionBuilder,
+        value: nir.Val,
+        loadOld: => nir.Val,
+        storeNew: => Unit
+    )(implicit
+        srcPosition: nir.SourcePosition,
+        scopeId: nir.ScopeId
+    ): Unit = {
+      // Keep the incoming value alive independently of its source local.
+      incref(buf, value)
+
+      // Read the reference currently owned by the slot.
+      val oldValue = loadOld
+
+      // Replace the slot's reference.
+      storeNew
+
+      // Release the slot's previous ownership.
+      decref(buf, oldValue)
     }
 
     // Fastpath lookup for itable entry calculated based on input traitId
@@ -2009,6 +2086,24 @@ private[scalanative] object Lower {
       genLoadOp(buf, n, nir.Op.Load(ty, elemPtr, Some(nir.MemoryOrder.Unordered)))
     }
 
+    // def genArraystoreOp(
+    //     buf: nir.InstructionBuilder,
+    //     n: nir.Local,
+    //     op: nir.Op.Arraystore
+    // )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
+    //   val nir.Op.Arraystore(ty, arr, idx, v) = op
+    //   val len = fresh()
+    //   val value = genVal(buf, v)
+
+    //   genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
+    //   genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
+
+    //   val arrTy = arrayMemoryLayout(ty)
+    //   val elemPtr = buf.elem(arrTy, arr, arrayValuePath(idx), unwind)
+
+    //   genStoreOp(buf, n, nir.Op.Store(ty, elemPtr, value, Some(nir.MemoryOrder.Unordered)))
+    // }
+
     def genArraystoreOp(
         buf: nir.InstructionBuilder,
         n: nir.Local,
@@ -2023,7 +2118,24 @@ private[scalanative] object Lower {
 
       val arrTy = arrayMemoryLayout(ty)
       val elemPtr = buf.elem(arrTy, arr, arrayValuePath(idx), unwind)
-      genStoreOp(buf, n, nir.Op.Store(ty, elemPtr, value, Some(nir.MemoryOrder.Unordered)))
+      // val elemPtr = buf.elem(arrTy, genVal(buf, arr), arrayValuePath(idx), unwind)
+
+      if (PyRefCounting.isManaged(ty)) {
+        storeManagedReference(
+          buf,
+          value,
+          loadOld = {
+            val oldLocal = fresh()
+            genLoadOp(buf, oldLocal, nir.Op.Load(ty, elemPtr, Some(nir.MemoryOrder.Unordered)))
+            nir.Val.Local(oldLocal, ty)
+          },
+          storeNew = {
+            genStoreOp(buf, n, nir.Op.Store(ty, elemPtr, value, Some(nir.MemoryOrder.Unordered)))
+          }
+        )
+      } else {
+        genStoreOp(buf, n, nir.Op.Store(ty, elemPtr, value, Some(nir.MemoryOrder.Unordered)))
+      }
     }
 
     def genArraylengthOp(

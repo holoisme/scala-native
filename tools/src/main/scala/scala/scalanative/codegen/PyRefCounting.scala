@@ -84,7 +84,7 @@ private[codegen] object PyRefCounting {
 
   private val PtrClass = Global.Top("scala.scalanative.unsafe.Ptr")
 
-  private def isManaged(ty: Type): Boolean = {
+  def isManaged(ty: Type): Boolean = {
     if (ty == Type.Unit || ty == Type.Ptr) {
       return false
     }
@@ -425,18 +425,32 @@ private[codegen] object PyRefCounting {
     ): Set[Local] = {
       val live = targetLiveIn.getOrElse(target.id, Set.empty)
       val paramIds = target.params.iterator.map(_.id).toSet
-      val liveParams = target.params.filter(param => live.contains(param.id))
+      // val liveParams = target.params.filter(param => live.contains(param.id))
+      // val args = nextArgs(next)
+
+      // val mappedArgs =
+      //   liveParams
+      //     .zip(args)
+      //     .iterator
+      //     .flatMap {
+      //       case (_, arg) =>
+      //         localOf(arg)
+      //     }
+      //     .toSet
+
       val args = nextArgs(next)
 
+      require(
+        target.params.length == args.length,
+        s"Block argument mismatch for ${target.id}: " +
+          s"${target.params.length} parameters, ${args.length} arguments"
+      )
+
       val mappedArgs =
-        liveParams
-          .zip(args)
-          .iterator
-          .flatMap {
-            case (_, arg) =>
-              localOf(arg)
-          }
-          .toSet
+        target.params.zip(args).iterator.collect {
+          case (param, arg) if live.contains(param.id) =>
+            localOf(arg)
+        }.flatten.toSet
 
       val exceptionId = unwindLocal(next).map(_.id).toSet
 
@@ -702,18 +716,32 @@ private[codegen] object PyRefCounting {
       val params = target.params
       val paramIds = params.iterator.map(_.id).toSet
 
-      val liveParams = params.filter(param => targetLive.contains(param.id))
+      // val liveParams = params.filter(param => targetLive.contains(param.id))
+      // val args = nextArgs(next)
+
+      // val mappedArgs =
+      //   liveParams
+      //     .zip(args)
+      //     .iterator
+      //     .flatMap {
+      //       case (_, arg) =>
+      //         localOf(arg)
+      //     }
+      //     .toSet
+
       val args = nextArgs(next)
 
+      require(
+        target.params.length == args.length,
+        s"Block argument mismatch for ${target.id}: " +
+          s"${target.params.length} parameters, ${args.length} arguments"
+      )
+
       val mappedArgs =
-        liveParams
-          .zip(args)
-          .iterator
-          .flatMap {
-            case (_, arg) =>
-              localOf(arg)
-          }
-          .toSet
+        target.params.zip(args).iterator.collect {
+          case (param, arg) if targetLive.contains(param.id) =>
+            localOf(arg)
+        }.flatten.toSet
 
       val exceptionId = unwindLocal(next).map(_.id).toSet
 
