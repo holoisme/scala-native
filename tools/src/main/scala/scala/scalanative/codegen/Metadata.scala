@@ -21,14 +21,15 @@ private[scalanative] class Metadata(
   val lockWordType = if (usesLockWords) Some(nir.Type.Ptr) else None
   private[codegen] val lockWordVals = lockWordType.map(_ => nir.Val.Null).toList
 
-  val pyImmortal = Integer.MAX_VALUE.toLong + 1
-  
-  val pythonHeaderType: Seq[nir.Type] =
-    if (usesPythonAbi) Seq(nir.Type.Size, nir.Type.Ptr) else Seq()
-  private[codegen] def pythonHeaderVals(rc: Long, rtti: nir.Val) =
-    if (usesPythonAbi) Seq(nir.Val.Size(rc), rtti) else Seq()
+  // val pyImmortal = Integer.MAX_VALUE.toLong + 1
+  val pyImmortal = Integer.MAX_VALUE.toLong
 
-  private[codegen] val pyImmortalHeader = pythonHeaderVals(pyImmortal, nir.Val.Null)
+  val pythonHeaderType: Seq[nir.Type] =
+    if (usesPythonAbi) Seq(nir.Type.Size, nir.Type.Ptr, nir.Type.Size) else Seq()
+  private[codegen] def pythonHeaderVals(rc: Long, rtti: nir.Val, nitems: Long) =
+    if (usesPythonAbi) Seq(nir.Val.Size(rc), rtti, nir.Val.Size(nitems)) else Seq()
+
+  private[codegen] val pyImmortalHeader = pythonHeaderVals(pyImmortal, nir.Val.Null, 0)
 
   // private[codegen] val defaultPythonHeaderVals = pythonHeaderVals(
   //   1,

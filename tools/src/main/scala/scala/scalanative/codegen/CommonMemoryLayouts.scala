@@ -12,7 +12,7 @@ private[codegen] class CommonMemoryLayouts(implicit meta: Metadata) {
 
   private object Common {
     final val RttiIdx =
-      if (meta.usesPythonAbi) 2
+      if (meta.usesPythonAbi) 3
       else 0
     final val LockWordIdx =
       if (meta.usesLockWords) RttiIdx + 1
@@ -128,6 +128,7 @@ private[codegen] class CommonMemoryLayouts(implicit meta: Metadata) {
       ) {
     final val PyRefCntIdx = 0
     final val PyTypeIdx = 1
+    final val PyObSize = 2
     final val RttiIdx = Common.RttiIdx
     final val LockWordIdx = Common.LockWordIdx
     final val LengthIdx =

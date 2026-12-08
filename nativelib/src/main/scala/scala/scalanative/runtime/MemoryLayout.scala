@@ -23,7 +23,7 @@ private[runtime] object MemoryLayout {
 
   object Rtti {
     @alwaysinline def ClassOffset =
-      if (isPythonABIEnabled) PtrSize * 2
+      if (isPythonABIEnabled) PtrSize * 3
       else 0
     @alwaysinline def LockWordOffset =
       ClassOffset + (if (isMultithreadingEnabled) PtrSize
@@ -50,7 +50,7 @@ private[runtime] object MemoryLayout {
 
   object ClassRtti {
     @alwaysinline def RttiOffset =
-      if (isPythonABIEnabled) PtrSize * 2
+      if (isPythonABIEnabled) PtrSize * 3
       else 0
     @alwaysinline def SizeOffset = RttiOffset + Rtti.size
     // Remaining fields has optional or contain intrinsic data,
@@ -59,7 +59,7 @@ private[runtime] object MemoryLayout {
 
   object Object {
     @alwaysinline def RttiOffset =
-      if (isPythonABIEnabled) PtrSize * 2
+      if (isPythonABIEnabled) PtrSize * 3
       else 0
     @alwaysinline def LockWordOffset =
       RttiOffset + (if (isMultithreadingEnabled) PtrSize
@@ -71,7 +71,7 @@ private[runtime] object MemoryLayout {
 
   object Array {
     @alwaysinline def RttiOffset =
-      if (isPythonABIEnabled) PtrSize * 2
+      if (isPythonABIEnabled) PtrSize * 3
       else 0
     @alwaysinline def LockWordOffset =
       RttiOffset + (if (isMultithreadingEnabled) PtrSize
