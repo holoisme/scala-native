@@ -285,13 +285,12 @@ Exception scalanative_catch(_Unwind_Exception *unwindException) {
     return exception;
 }
 
-
 #ifdef SCALANATIVE_PYTHONABI
 void scalanative_Throwable_throwPyErr(Exception obj) {
 
     scalanative_Throwable_showStackTrace(obj);
 
-    char* message = asciiStringToCString(scalanative_objectToString(obj));
+    char *message = asciiStringToCString(scalanative_objectToString(obj));
     printf("scalanative_Throwable_throwPyErr with %s\n", message);
     fflush(stdout);
 
@@ -360,14 +359,9 @@ void scalanative_throw(Exception obj) {
                 "a valid catch handler for exception when unwinding execution "
                 "stack.\n",
                 snFatalErrorPrefix);
-        fprintf(stderr,
-                "%s Exception: %p\n",
-                snFatalErrorPrefix,
-                obj);
-        fprintf(stderr,
-                "%s Aborting...\n",
-                snFatalErrorPrefix);
-        char* message = asciiStringToCString(scalanative_objectToString(obj));
+        fprintf(stderr, "%s Exception: %p\n", snFatalErrorPrefix, obj);
+        fprintf(stderr, "%s Aborting...\n", snFatalErrorPrefix);
+        char *message = asciiStringToCString(scalanative_objectToString(obj));
         printf("scalanative_Throwable_throwPyErr with %s\n", message);
         fflush(stdout);
         free(message);

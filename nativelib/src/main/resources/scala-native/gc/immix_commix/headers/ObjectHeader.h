@@ -43,32 +43,32 @@ typedef struct ITableEntry {
     void **vtable;
 } ITableEntry;
 
-static int32_t FIELD_TY_BOOL   = 1;
-static int32_t FIELD_TY_BYTE   = 2;
-static int32_t FIELD_TY_CHAR   = 3;
-static int32_t FIELD_TY_SHORT  = 4;
-static int32_t FIELD_TY_INT    = 5;
-static int32_t FIELD_TY_LONG   = 6;
-static int32_t FIELD_TY_FLOAT  = 7;
+static int32_t FIELD_TY_BOOL = 1;
+static int32_t FIELD_TY_BYTE = 2;
+static int32_t FIELD_TY_CHAR = 3;
+static int32_t FIELD_TY_SHORT = 4;
+static int32_t FIELD_TY_INT = 5;
+static int32_t FIELD_TY_LONG = 6;
+static int32_t FIELD_TY_FLOAT = 7;
 static int32_t FIELD_TY_DOUBLE = 8;
 static int32_t FIELD_TY_STRING = 9;
-static int32_t FIELD_TY_REF    = 10;
+static int32_t FIELD_TY_REF = 10;
 
-static int32_t FIELD_FLAG_CONST    = 1;
+static int32_t FIELD_FLAG_CONST = 1;
 
 #ifdef USES_PYTHONABI
 typedef struct PyField {
-    char* name;
+    char *name;
     int32_t offset;
     int32_t ty;
     int32_t flags;
 } PyField;
 
 typedef struct PySlots {
-    PyMethodDef* methods;
+    PyMethodDef *methods;
     PyCFunction meth_apply;
     PyCFunction meth_length;
-    PyField* fields;
+    PyField *fields;
 } PySlots;
 #endif
 
@@ -96,9 +96,9 @@ typedef struct Rtti {
     ITableEntry *itable; // ITableEntry[itableCount]
     struct Rtti *superclass;
 #ifdef USES_PYTHONABI
-    PyTypeObject* pyType;   // NULL at init, a pytype will be allocated when
-                            // this class is used to allocate an object
-    PySlots* pySlots;
+    PyTypeObject *pyType; // NULL at init, a pytype will be allocated when
+                          // this class is used to allocate an object
+    PySlots *pySlots;
 #endif
 } Rtti;
 
@@ -224,7 +224,7 @@ static inline Field_t Field_allignedLockRef(const Field_t field) {
 //     return buf;
 // }
 
-static char *asciiStringToCString(StringObject* string) {
+static char *asciiStringToCString(StringObject *string) {
     CharArray *strChars = string->value;
     int nameLength = strChars->header.length;
     char *buf = calloc(nameLength + 1, sizeof(char));
@@ -235,7 +235,7 @@ static char *asciiStringToCString(StringObject* string) {
     return buf;
 }
 
-static char *Rtti_name(Rtti* rtti) {
+static char *Rtti_name(Rtti *rtti) {
     return asciiStringToCString(rtti->rt.name);
 }
 

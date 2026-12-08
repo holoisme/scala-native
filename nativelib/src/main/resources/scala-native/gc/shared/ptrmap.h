@@ -17,7 +17,8 @@ typedef struct {
     size_t count;
 } PtrMap;
 
-// SplitMix64-style finalizer to mix pointer bits well (especially low alignment bits)
+// SplitMix64-style finalizer to mix pointer bits well (especially low alignment
+// bits)
 static inline size_t hash_ptr(const void *ptr) {
     uintptr_t x = (uintptr_t)ptr;
     x ^= x >> 30;
@@ -37,7 +38,8 @@ bool ptrmap_init(PtrMap *map, size_t initial_capacity) {
 
     // calloc zeroes memory, setting all keys to NULL (empty sentinel)
     map->entries = calloc(cap, sizeof(PtrMapEntry));
-    if (!map->entries) return false;
+    if (!map->entries)
+        return false;
 
     map->capacity = cap;
     map->count = 0;
@@ -53,7 +55,8 @@ void ptrmap_free(PtrMap *map) {
 
 static bool ptrmap_resize(PtrMap *map, size_t new_capacity) {
     PtrMapEntry *new_entries = calloc(new_capacity, sizeof(PtrMapEntry));
-    if (!new_entries) return false;
+    if (!new_entries)
+        return false;
 
     size_t mask = new_capacity - 1;
     for (size_t i = 0; i < map->capacity; i++) {
@@ -75,7 +78,8 @@ static bool ptrmap_resize(PtrMap *map, size_t new_capacity) {
 
 // Note: key cannot be NULL (NULL is used as the empty slot sentinel)
 bool ptrmap_insert(PtrMap *map, void *key, void *value) {
-    if (!key) return false;
+    if (!key)
+        return false;
 
     // Grow when load factor exceeds 70%
     if ((map->count + 1) * 10 > map->capacity * 7) {
@@ -104,14 +108,16 @@ bool ptrmap_insert(PtrMap *map, void *key, void *value) {
 
 // Returns true if found (writing result to *out_value), false otherwise
 bool ptrmap_lookup(const PtrMap *map, const void *key, void **out_value) {
-    if (!key || map->count == 0) return false;
+    if (!key || map->count == 0)
+        return false;
 
     size_t mask = map->capacity - 1;
     size_t idx = hash_ptr(key) & mask;
 
     while (map->entries[idx].key != NULL) {
         if (map->entries[idx].key == key) {
-            if (out_value) *out_value = map->entries[idx].value;
+            if (out_value)
+                *out_value = map->entries[idx].value;
             return true;
         }
         idx = (idx + 1) & mask;

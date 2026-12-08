@@ -1,11 +1,9 @@
 package scala.scalanative
 package codegen
 
-import scalanative.linker.Class
-import scalanative.linker.ReachabilityAnalysis
-import scalanative.linker.Trait
-
 import scala.collection.mutable
+
+import scalanative.linker.{Class, ReachabilityAnalysis, Trait}
 
 private[scalanative] class Metadata(
     val analysis: ReachabilityAnalysis.Result,
@@ -25,11 +23,14 @@ private[scalanative] class Metadata(
   val pyImmortal = Integer.MAX_VALUE.toLong
 
   val pythonHeaderType: Seq[nir.Type] =
-    if (usesPythonAbi) Seq(nir.Type.Size, nir.Type.Ptr, nir.Type.Size) else Seq()
+    if (usesPythonAbi) Seq(nir.Type.Size, nir.Type.Ptr, nir.Type.Size)
+    else Seq()
   private[codegen] def pythonHeaderVals(rc: Long, rtti: nir.Val, nitems: Long) =
-    if (usesPythonAbi) Seq(nir.Val.Size(rc), rtti, nir.Val.Size(nitems)) else Seq()
+    if (usesPythonAbi) Seq(nir.Val.Size(rc), rtti, nir.Val.Size(nitems))
+    else Seq()
 
-  private[codegen] val pyImmortalHeader = pythonHeaderVals(pyImmortal, nir.Val.Null, 0)
+  private[codegen] val pyImmortalHeader =
+    pythonHeaderVals(pyImmortal, nir.Val.Null, 0)
 
   // private[codegen] val defaultPythonHeaderVals = pythonHeaderVals(
   //   1,

@@ -1,4 +1,3 @@
-
 package scala.scalanative
 package codegen
 
@@ -87,17 +86,17 @@ private[codegen] object PyRefCounting {
 
   private def isManaged(ty: Type): Boolean = {
     if (ty == Type.Unit || ty == Type.Ptr) {
-        return false
+      return false
     }
 
     ty match {
       case t: Type.RefKind => {
-        if(t.className == PtrClass) {
+        if (t.className == PtrClass) {
           return false
         }
         true
       }
-      case _               => false
+      case _ => false
     }
   }
 
@@ -374,8 +373,7 @@ private[codegen] object PyRefCounting {
     val ownedLocals = mutable.Set.empty[Local]
 
     definitions.foreach {
-      case (local, ownership)
-          if ownership != DefinitionOwnership.NotManaged =>
+      case (local, ownership) if ownership != DefinitionOwnership.NotManaged =>
         ownedLocals += local
 
       case _ =>
@@ -431,9 +429,14 @@ private[codegen] object PyRefCounting {
       val args = nextArgs(next)
 
       val mappedArgs =
-        liveParams.zip(args).iterator.flatMap { case (_, arg) =>
-          localOf(arg)
-        }.toSet
+        liveParams
+          .zip(args)
+          .iterator
+          .flatMap {
+            case (_, arg) =>
+              localOf(arg)
+          }
+          .toSet
 
       val exceptionId = unwindLocal(next).map(_.id).toSet
 
@@ -483,8 +486,7 @@ private[codegen] object PyRefCounting {
       val point = ProgramPoint(block.id, terminatorIndex)
 
       terminator match {
-        case _: Inst.Jump | _: Inst.If | _: Inst.Switch |
-            _: Inst.LinktimeIf =>
+        case _: Inst.Jump | _: Inst.If | _: Inst.Switch | _: Inst.LinktimeIf =>
 
           block.outEdges.filterNot(edge => isUnwind(edge.next)).foreach {
             edge =>
@@ -501,20 +503,19 @@ private[codegen] object PyRefCounting {
 
               val args = nextArgs(edge.next)
 
-              edge.to.params.zip(args).foreach { case (param, arg) =>
-                if (
-                  liveInTarget.contains(param.id) &&
-                  isManaged(param.ty) &&
-                  isManaged(arg)
-                ) {
-                  val token = tokens.getOrElse(
-                    param.id,
-                    throw new IllegalStateException(
-                      s"Missing ownership token for block parameter ${param.id}"
+              edge.to.params.zip(args).foreach {
+                case (param, arg) =>
+                  if (liveInTarget.contains(param.id) &&
+                      isManaged(param.ty) &&
+                      isManaged(arg)) {
+                    val token = tokens.getOrElse(
+                      param.id,
+                      throw new IllegalStateException(
+                        s"Missing ownership token for block parameter ${param.id}"
+                      )
                     )
-                  )
-                  actions += Action.IncRef(arg, token)
-                }
+                    actions += Action.IncRef(arg, token)
+                  }
               }
 
               val sourceLive =
@@ -580,90 +581,93 @@ private[codegen] object PyRefCounting {
     // Instruction-local acquisitions, call argument protections,
     // normal cleanup, and exceptional cleanup.
     graph.all.foreach { block =>
-      block.insts.zipWithIndex.foreach { case (inst, index) =>
-        val point = ProgramPoint(block.id, index)
+      block.insts.zipWithIndex.foreach {
+        case (inst, index) =>
+          val point = ProgramPoint(block.id, index)
 
-        inst match {
-          case Inst.Let(id, op, unwind) =>
-            val before = mutable.ArrayBuffer.empty[Action]
-            val after = mutable.ArrayBuffer.empty[Action]
+          inst match {
+            case Inst.Let(id, op, unwind) =>
+              val before = mutable.ArrayBuffer.empty[Action]
+              val after = mutable.ArrayBuffer.empty[Action]
 
-            // Arguments are borrowed by the callee. Protect each managed
-            // argument for the duration of the call.
-            val callTokens =
-              op match {
-                case Op.Call(_, _, args) =>
-                  args.zipWithIndex.collect {
-                    case (arg, argIndex) if isManaged(arg) =>
-                      val token = freshToken()
-                      before += Action.IncRef(arg, token)
-                      (arg, token)
-                  }
+              // Arguments are borrowed by the callee. Protect each managed
+              // argument for the duration of the call.
+              val callTokens =
+                op match {
+                  case Op.Call(_, _, args) =>
+                    args.zipWithIndex.collect {
+                      case (arg, argIndex) if isManaged(arg) =>
+                        val token = freshToken()
+                        before += Action.IncRef(arg, token)
+                        (arg, token)
+                    }
+
+                  case _ =>
+                    Seq.empty
+                }
+
+              // The result local acquires its own reference when the
+              // operation returns a borrowed reference.
+              definitions.get(id) match {
+                case Some(DefinitionOwnership.BorrowedResult) =>
+                  after += Action.IncRef(
+                    Val.Local(id, op.resty),
+                    tokens(id)
+                  )
 
                 case _ =>
-                  Seq.empty
+                  ()
               }
 
-            // The result local acquires its own reference when the
-            // operation returns a borrowed reference.
-            definitions.get(id) match {
-              case Some(DefinitionOwnership.BorrowedResult) =>
-                after += Action.IncRef(
-                  Val.Local(id, op.resty),
-                  tokens(id)
-                )
-
-              case _ =>
-                ()
-            }
-
-            // Normal return from a call releases its temporary argument refs.
-            callTokens.foreach { case (arg, token) =>
-              after += Action.DecRef(arg, token)
-            }
-
-            val liveBefore =
-              liveness.before.getOrElse(point, Set.empty)
-
-            val liveAfter =
-              liveness.after.getOrElse(point, Set.empty)
-
-            val candidates =
-              liveBefore ++
-                (if (isManaged(op.resty)) Set(id) else Set.empty[Local])
-
-            after ++= decRefs(candidates -- liveAfter)
-
-            if (before.nonEmpty) {
-              beforeActions(point) = before.toSeq
-            }
-
-            if (after.nonEmpty) {
-              afterActions(point) = after.toSeq
-            }
-
-            // On unwind, the call result does not exist. Release temporary
-            // argument protections and all owned locals not needed by handler.
-            if (unwind ne Next.None) {
-              val target = graph.find(unwind.id)
-              val handlerLive = edgeLive(target, unwind, liveness.in)
-
-              val exceptional = mutable.ArrayBuffer.empty[Action]
-
-              callTokens.foreach { case (arg, token) =>
-                exceptional += Action.DecRef(arg, token)
+              // Normal return from a call releases its temporary argument refs.
+              callTokens.foreach {
+                case (arg, token) =>
+                  after += Action.DecRef(arg, token)
               }
 
-              exceptional ++= decRefs(liveBefore -- handlerLive)
+              val liveBefore =
+                liveness.before.getOrElse(point, Set.empty)
 
-              if (exceptional.nonEmpty) {
-                unwindActions(point) = exceptional.toSeq
+              val liveAfter =
+                liveness.after.getOrElse(point, Set.empty)
+
+              val candidates =
+                liveBefore ++
+                  (if (isManaged(op.resty)) Set(id) else Set.empty[Local])
+
+              after ++= decRefs(candidates -- liveAfter)
+
+              if (before.nonEmpty) {
+                beforeActions(point) = before.toSeq
               }
-            }
 
-          case _ =>
-            ()
-        }
+              if (after.nonEmpty) {
+                afterActions(point) = after.toSeq
+              }
+
+              // On unwind, the call result does not exist. Release temporary
+              // argument protections and all owned locals not needed by handler.
+              if (unwind ne Next.None) {
+                val target = graph.find(unwind.id)
+                val handlerLive = edgeLive(target, unwind, liveness.in)
+
+                val exceptional = mutable.ArrayBuffer.empty[Action]
+
+                callTokens.foreach {
+                  case (arg, token) =>
+                    exceptional += Action.DecRef(arg, token)
+                }
+
+                exceptional ++= decRefs(liveBefore -- handlerLive)
+
+                if (exceptional.nonEmpty) {
+                  unwindActions(point) = exceptional.toSeq
+                }
+              }
+
+            case _ =>
+              ()
+          }
       }
     }
 
@@ -702,9 +706,14 @@ private[codegen] object PyRefCounting {
       val args = nextArgs(next)
 
       val mappedArgs =
-        liveParams.zip(args).iterator.flatMap { case (_, arg) =>
-          localOf(arg)
-        }.toSet
+        liveParams
+          .zip(args)
+          .iterator
+          .flatMap {
+            case (_, arg) =>
+              localOf(arg)
+          }
+          .toSet
 
       val exceptionId = unwindLocal(next).map(_.id).toSet
 
@@ -732,9 +741,8 @@ private[codegen] object PyRefCounting {
               edgeLive(target, unwind)
             }.toSet
 
-          live =
-            instUses(inst) ++
-              ((live ++ exceptionalLive) -- instDefs(inst))
+          live = instUses(inst) ++
+            ((live ++ exceptionalLive) -- instDefs(inst))
         }
 
         if (live != liveIn(block.id)) {
@@ -772,9 +780,8 @@ private[codegen] object PyRefCounting {
             edgeLive(target, unwind)
           }.toSet
 
-        live =
-          instUses(inst) ++
-            ((live ++ exceptionalLive) -- instDefs(inst))
+        live = instUses(inst) ++
+          ((live ++ exceptionalLive) -- instDefs(inst))
 
         before(point) = live
       }
@@ -787,7 +794,6 @@ private[codegen] object PyRefCounting {
     )
   }
 }
-
 
 // package scala.scalanative.codegen
 

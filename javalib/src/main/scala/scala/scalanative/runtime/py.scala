@@ -1,7 +1,6 @@
 package scala.scalanative.runtime
 
-import scala.scalanative.unsafe.CVoidPtr
-import scala.scalanative.unsafe.extern
+import scala.scalanative.unsafe.{CVoidPtr, extern}
 
 @extern
 object py {

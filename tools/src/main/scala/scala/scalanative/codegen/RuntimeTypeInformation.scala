@@ -125,7 +125,7 @@ private[codegen] class RuntimeTypeInformation(info: ScopeInfo)(implicit
             itable.const ::
             superClass ::
             pyTypeCache.toList :::
-            pySlots :: //.toList :::
+            pySlots ::
             dynmap :::
             meta.vtable(cls).value ::
             Nil

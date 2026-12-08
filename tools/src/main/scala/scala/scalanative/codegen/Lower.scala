@@ -3,15 +3,13 @@ package scala.scalanative
 package codegen
 
 import scala.collection.mutable
+
 import scala.scalanative.nir.InstructionBuilder
 import scala.scalanative.nir.Type.Ptr as rttiObj
-
 import scalanative.interflow.UseDef.eliminateDeadCode
 import scalanative.linker.*
-import scalanative.nir.ControlFlow.Block
-import scalanative.nir.ControlFlow.Graph
-import scalanative.util.ScopedVar
-import scalanative.util.unsupported
+import scalanative.nir.ControlFlow.{Block, Graph}
+import scalanative.util.{ScopedVar, unsupported}
 
 private[scalanative] object Lower {
 
@@ -2783,7 +2781,7 @@ private[scalanative] object Lower {
     GC.member(nir.Sig.Extern("scalanative_GC_set_mutator_thread_state")),
     nir.Type.Ptr
   )
-  
+
   val PyXIncRefName = extern("Py_XIncRef")
   val PyXIncRefSig =
     nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)

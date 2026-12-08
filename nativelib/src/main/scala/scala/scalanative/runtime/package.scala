@@ -305,14 +305,14 @@ package object runtime {
   @noinline
   @exported("scalanative_checkObjectType")
   def checkObjectType(obj: Object, cls: Class[?]): Int = {
-      val result = cls.isInstance(obj)
-      // println(s"Checking object ${obj.toString} with class ${cls.getSimpleName()}: ${result}")
-      // cls.isInstance(obj)
-      if(result) {
-          1
-      } else {
-          0
-      }
+    val result = cls.isInstance(obj)
+    // println(s"Checking object ${obj.toString} with class ${cls.getSimpleName()}: ${result}")
+    // cls.isInstance(obj)
+    if (result) {
+      1
+    } else {
+      0
+    }
   }
 
   @extern private[runtime] object StackOverflowGuards {
