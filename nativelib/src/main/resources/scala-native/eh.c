@@ -18,6 +18,7 @@
 
 #ifdef SCALANATIVE_PYTHONABI
 #include <Python.h>
+#include "python/object.h"
 #endif
 
 void scalanative_bubbleExceptionToPython(Exception obj);
@@ -47,6 +48,9 @@ typedef struct ExceptionWrapper {
 
 extern OnCatchHandler scalanative_Throwable_onCatchHandler(Exception exception);
 extern void scalanative_Throwable_showStackTrace(Exception exception);
+
+// extern PyObject* scalanative_exceptionToString(Exception exception);
+
 extern ExceptionWrapper *
 scalanative_Throwable_exceptionWrapper(Exception exception);
 
@@ -284,9 +288,14 @@ Exception scalanative_catch(_Unwind_Exception *unwindException) {
 
 #ifdef SCALANATIVE_PYTHONABI
 void scalanative_Throwable_throwPyErr(Exception obj) {
-    // printf("scalanative_Throwable_throwPyErr\n");
-    // fflush(stdout);
-    PyObject *msg = PyUnicode_FromString("scala.SomeException: something went wrong");
+
+    scalanative_Throwable_showStackTrace(obj);
+
+    char* message = asciiStringToCString(scalanative_objectToString(obj));
+    printf("scalanative_Throwable_throwPyErr with %s\n", message);
+    fflush(stdout);
+
+    PyObject *msg = PyUnicode_FromString(message);
 
     if (msg == NULL)
         return;
@@ -294,7 +303,7 @@ void scalanative_Throwable_throwPyErr(Exception obj) {
     // printf("Step 1\n");
     // fflush(stdout);
     PyErr_SetObject(PyExc_RuntimeError, msg);
-    
+
     // printf("Step 2\n");
     // fflush(stdout);
     Py_DECREF(msg);
@@ -358,8 +367,12 @@ void scalanative_throw(Exception obj) {
         fprintf(stderr,
                 "%s Aborting...\n",
                 snFatalErrorPrefix);
-        
-        // scalanative_Throwable_showStackTrace(obj);
+        char* message = asciiStringToCString(scalanative_objectToString(obj));
+        printf("scalanative_Throwable_throwPyErr with %s\n", message);
+        fflush(stdout);
+        free(message);
+
+        scalanative_Throwable_showStackTrace(obj);
         fflush(stderr);
         fflush(stdout);
         abort();
