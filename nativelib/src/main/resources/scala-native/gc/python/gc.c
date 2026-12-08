@@ -1,3 +1,4 @@
+
 #if defined(SCALANATIVE_GC_PYTHON)
 
 // sscanf and getEnv is deprecated in WinCRT, disable warnings
@@ -17,12 +18,38 @@
 #include "shared/Log.h"
 #include <assert.h>
 #include "python/slots.h"
+#include "shared/ptrmap.h"
+#include "python/metrics.h"
+#include "shared/ptrlist.h"
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define GC_ASAN
 #endif
 #endif
+
+__attribute__((used)) void _scalanative_printMetrics() {
+    printf("Metrics:\n");
+    printf("  Allocated objects: %zu\n", ALLOCATED_OBJECTS);
+    printf("  Allocated non-const objects: %zu\n", ALLOCATED_NON_CONST_OBJECTS);
+    printf("  Freed objects: %zu\n", FREED_OBJECTS);
+
+    if(SN_OBJECTS.items != NULL) {
+        printf("  Leftovers (%zu):\n", SN_OBJECTS.count);
+        for(ssize_t i = 0; i < SN_OBJECTS.count; i++) {
+            Object* element = ptrlist_get(&SN_OBJECTS, i);
+            Py_ssize_t refcnt = Py_REFCNT(element);
+            char* name = Rtti_name(element->rtti);
+            if(Object_IsArray(element)) {
+                ArrayHeader* arr = (ArrayHeader*)element;
+                printf("    array %s [%zu] at %p (len = %d)\n", name, refcnt, element, arr->length);
+            } else {
+                printf("    %s [%zu] at %p\n", name, refcnt, element);
+            }
+            free(name);
+        }
+    }
+}
 
 int scalanative_bubbleExceptionToPython(Object* obj) {
     printf("[bubbleExceptionToPython] Step 1\n");
@@ -40,43 +67,56 @@ int scalanative_bubbleExceptionToPython(Object* obj) {
 
 static size_t TOTAL_ALLOCATED = 0L; // Track total allocated memory
 
-PyTypeObject* scalanative_PyType_fromRtti(Rtti* info);
+PyTypeObject* scalanative_PyType_fromRtti(Rtti* info, bool enable_gc);
 
-
-PyTypeObject *scalanative_PyType_allocFromRtti(Rtti *rtti) {
+PyTypeObject *scalanative_PyType_allocFromRtti(Rtti *rtti, bool enable_gc) {
     if (rtti == NULL || PyErr_Occurred() != NULL) {
+        printf("rtti == NULL || PyErr_Occurred() != NULL\n");
+        fflush(stdout);
+        PyErr_Print();
         return NULL;
     }
 
     char *name = Rtti_name(rtti);
-    // fprintf(stderr, "Allocating type \"%s\"...\n", name);
-    // fflush(stderr);
+    printf("Allocating type \"%s\" (instance size = %d, gc = %d): ", name, rtti->size, enable_gc);
+    print_my_fields(rtti);
+    fflush(stderr);
 
     if (name == NULL) {
+        printf("name == NULL\n");
+        fflush(stdout);
         return NULL;
     }
 
+    // bool is_array = Rtti_IsArray(rtti);
+
     PyType_Slot* slots = scalanative_PyType_generateSlots(rtti, name);
+
+    unsigned int flags =
+        Py_TPFLAGS_BASETYPE |
+        Py_TPFLAGS_DISALLOW_INSTANTIATION | // we'll write constructors of our own
+        Py_TPFLAGS_IMMUTABLETYPE;
+        // 0;
+
+    if(enable_gc) {
+        flags |= Py_TPFLAGS_HAVE_GC;
+    }
 
     PyType_Spec spec = {
         .name = name,
         .basicsize = rtti->size,
         .itemsize = 0,
-        .flags =
-            Py_TPFLAGS_BASETYPE |
-            Py_TPFLAGS_DISALLOW_INSTANTIATION | // we'll write constructors of our own
-            Py_TPFLAGS_IMMUTABLETYPE |
-            Py_TPFLAGS_HAVE_GC,
+        .flags = flags,
         .slots = slots
     };
 
     PyObject *bases = NULL;
 
     if (rtti->superclass != NULL) {
-        PyTypeObject *base = scalanative_PyType_fromRtti(rtti->superclass);
+        PyTypeObject *base = scalanative_PyType_fromRtti(rtti->superclass, enable_gc);
 
         if (base == NULL) {
-            fprintf(stderr, "[ERROR PYTY] Base is null \"%s\" %d\n", name, rtti->size);
+            printf("[ERROR PYTY] Base is null \"%s\" %d\n", name, rtti->size);
             fflush(stderr);
             free(name);
             return NULL;
@@ -89,36 +129,122 @@ PyTypeObject *scalanative_PyType_allocFromRtti(Rtti *rtti) {
 
     Py_XDECREF(bases);
 
-    // fprintf(stderr, " OK!\n");
-    // fflush(stderr);
-
     return (PyTypeObject *)obj;
 }
 
-PyTypeObject* scalanative_PyType_fromRtti(Rtti* info) {
-    if(info->pyType == NULL) {
-        info->pyType = scalanative_PyType_allocFromRtti(info);
-    }
 
-    return info->pyType;
+PtrMap no_gc_pytypes = {
+    .entries = NULL,
+    .capacity = 0,
+    .count = 0
+};
+
+PyTypeObject* scalanative_PyType_fromRtti(Rtti* info, bool enable_gc) {
+    if(enable_gc) {
+        if(info->pyType == NULL) {
+            info->pyType = scalanative_PyType_allocFromRtti(info, true);
+        }
+
+        return info->pyType;
+    } else {
+        if(no_gc_pytypes.capacity == 0) {
+            ptrmap_init(&no_gc_pytypes, 16);
+        }
+
+        PyTypeObject* py_type = NULL;
+
+        ptrmap_lookup(&no_gc_pytypes, info, (void**)&py_type);
+
+        if(py_type == NULL) {
+            py_type = scalanative_PyType_allocFromRtti(info, false);
+            ptrmap_insert(&no_gc_pytypes, info, py_type);
+        }
+
+        return py_type;
+    }
 }
 
-void *scalanative_GC_alloc(Rtti *info, size_t size) {
-    size = (size + 7) & ~((size_t)7); // alignment
+int scalanative_is_constant_Rtti(Rtti *info) {
+    char* name = Rtti_name(info);
+    size_t len = strlen(name);
+    int result = len > 0 && name[len - 1] == '$';
+    free(name);
+    return result;
+}
 
-    Object *alloc = (Object *) PyObject_Calloc(1, size);
+// TODO GC
+void *scalanative_GC_alloc(Rtti *info, size_t _size) {
+    // size = (size + 7) & ~((size_t)7); // alignment
 
-    // fprintf(stderr, "Allocation [%zu bytes]: %p\n", size, alloc);
-    // fflush(stderr);
+    // char* name = Rtti_name(info);
+    // printf("[OBJ] Allocating %s with size=%zu\n", name, _size);
+    // free(name);
 
-    PyTypeObject* py_type = scalanative_PyType_fromRtti(info);
+    PyTypeObject* py_type = scalanative_PyType_fromRtti(info, true);
 
-    Py_SET_REFCNT(alloc, 1);
-    Py_SET_TYPE(&alloc->py, py_type);
+    // Object *alloc = NULL;
+
+    if(py_type == NULL) {
+        printf("[ERROBJ] Was NOT able to get py_type\n");
+        fflush(stdout);
+        return NULL;
+    }
+
+    if(py_type->tp_basicsize % 8 != 0) {
+        printf("[OBJ] HOPHOPHOP py_type->tp_basicsize = %zu\n", py_type->tp_basicsize);
+    }
 
 
+    if(py_type->tp_basicsize != _size) {
+        printf("DISCREPANCY of sizes py_type->tp_basicsize=%zu and _size=%zu", py_type->tp_basicsize, _size);
+        fflush(stdout);
+    }
+
+    char* name = Rtti_name(info);
+    // printf("[OBJ] Allocating %s with size=%zu\n", name, _size);
+    Object *alloc = PyObject_GC_New(Object, py_type);
+    // printf("  -> Object %s allocated at %p (size=%zu)\n", name, alloc, py_type->tp_basicsize);
+    free(name);
+
+    if (alloc == NULL) {
+        return NULL;
+    }
+
+    Py_SET_REFCNT(alloc, 0);
+
+    if(scalanative_is_constant_Rtti(info)) {
+        Py_INCREF(alloc);
+    } else {
+        ALLOCATED_NON_CONST_OBJECTS += 1;
+
+        if(SN_OBJECTS.items == NULL) {
+            ptrlist_init(&SN_OBJECTS, 16);
+        }
+
+        ptrlist_add(&SN_OBJECTS, alloc);
+    }
+
+    memset((char *)alloc + sizeof(PyVarObject), 0, py_type->tp_basicsize - sizeof(PyVarObject));
+
+    // if(py_type->tp_itemsize == 0) {
+    // } else {
+    //     Py_ssize_t nitems = (Py_ssize_t)((size - py_type->tp_basicsize) / py_type->tp_itemsize);
+    //     alloc = PyObject_GC_NewVar(Object, py_type, nitems);
+    //     if (alloc == NULL) {
+    //         return NULL;
+    //     }
+    //     // Py_INCREF(alloc);
+    //     // PyObject_GC_NewVar initializes PyObject_VAR_HEAD, but does not zero the rest
+    //     memset((char *)alloc + sizeof(PyVarObject), 0, size - sizeof(PyVarObject));
+    // }
+
+    alloc->py.ob_size = 0;
     alloc->rtti = info;
-    TOTAL_ALLOCATED += size;
+    ALLOCATED_OBJECTS += 1;
+    TOTAL_ALLOCATED += py_type->tp_basicsize;
+
+    PyObject_GC_Track((PyObject *)alloc);
+
     return alloc;
 }
 
@@ -131,14 +257,67 @@ void *scalanative_GC_alloc_large(Rtti *info, size_t size) {
 }
 
 void *scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
-    size_t size = info->size + length * stride;
-    ArrayHeader *alloc = (ArrayHeader *)scalanative_GC_alloc(info, size);
+    // size = (size + 7) & ~((size_t)7); // alignment
+
+    char* name = Rtti_name(info);
+    // printf("[ARR] Allocating %s with size=%zu, len=%zu, stride=%zu\n", name, size, length, stride);
+    // printf("[ARR] Allocating %s with len=%zu, stride=%zu\n", name, length, stride);
+
+
+    PyTypeObject* py_type = scalanative_PyType_fromRtti(info, true);
+
+    if(py_type == NULL) {
+        printf("[ERRARR] Was NOT able to get py_type\n");
+        fflush(stdout);
+        return NULL;
+    }
+
+    py_type->tp_itemsize = stride;
+
+    size_t size_ = py_type->tp_basicsize + length * stride;
+    size_t size = (size_ + 7) & ~((size_t)7); // alignment
+
+    // Py_ssize_t nitems = length; // (Py_ssize_t)((size - py_type->tp_basicsize) / py_type->tp_itemsize);
+    Py_ssize_t nitems = (Py_ssize_t)((size - py_type->tp_basicsize) / py_type->tp_itemsize);
+    // ArrayHeader* alloc = (ArrayHeader*) PyObject_GC_NewVar(Object, py_type, nitems);
+    // ArrayHeader* alloc = PyObject_GC_NewVar(ArrayHeader, py_type, nitems);
+    ArrayHeader* alloc = PyObject_GC_NewVar(ArrayHeader, py_type, nitems);
+
+    // printf("  -> Array %s allocated at %p (size=%zu, nitems=%zu for len %zu)\n", name, alloc, size, nitems, length);
+    free(name);
+    if (alloc == NULL) {
+        return NULL;
+    }
+
+    Py_SET_REFCNT(alloc, 0);
+
+    // PyObject_GC_NewVar initializes PyObject_VAR_HEAD, but does not zero the rest
+    memset((char *)alloc + sizeof(PyVarObject), 0, size - sizeof(PyVarObject));
+
+    // alloc->py.ob_size = length;
+    alloc->rtti = info;
+    TOTAL_ALLOCATED += size;
+    ALLOCATED_OBJECTS += 1;
+    ALLOCATED_NON_CONST_OBJECTS += 1;
+
+    // ArrayHeader *alloc = (ArrayHeader *)scalanative_GC_alloc(info, size);
     alloc->length = length;
     alloc->stride = stride;
+
+    if(SN_OBJECTS.items == NULL) {
+        ptrlist_init(&SN_OBJECTS, 16);
+    }
+
+    ptrlist_add(&SN_OBJECTS, alloc);
+
+    PyObject_GC_Track((PyObject *)alloc);
+
     return alloc;
 }
 
-void scalanative_GC_collect() {}
+void scalanative_GC_collect() {
+    PyGC_Collect();
+}
 
 void scalanative_GC_set_weak_references_collected_callback(
     WeakReferencesCollectedCallback callback) {}
@@ -193,16 +372,22 @@ void scalanative_GC_init() {
 
 int scalanative_InitPySetType(Object *object) {
     Rtti* rtti = object->rtti;
-    PyTypeObject* py_type = scalanative_PyType_fromRtti(rtti);
+    PyTypeObject* py_type = scalanative_PyType_fromRtti(rtti, false);
 
     if(py_type == NULL) {
-        fprintf(stderr, "Couldn't initialize constant object\n");
+        printf("Couldn't initialize constant object\n");
         fflush(stderr);
         return 1;
     }
 
     Py_SET_REFCNT(object, PY_SSIZE_T_MAX);
     Py_SET_TYPE(&object->py, py_type);
+
+    // For debugging
+    // char* name = Rtti_name(rtti);
+    // printf("[InitPySetType] %s at %p\n", name, object);
+    // fflush(stdout);
+    // free(name);
 
     return 0;
 }
@@ -224,5 +409,64 @@ int PyUnicode_Check_fn(PyObject *object) {
 }
 
 int scalanative_checkObjectType(PyObject *object, PyObject *cls);
+
+void Py_XIncRef(Object* object) {
+    Py_XINCREF(object);
+}
+
+void Py_XIncRefPrint(Object* object, StringObject* msg) {
+    char* m = asciiStringToCString(msg);
+    printf("[%p] %s\n", object, m);
+    fflush(stdout);
+    free(m);
+
+    Py_XINCREF(object);
+}
+
+void Py_XDecRef(Object* object) {
+    Py_XDECREF(object);
+}
+
+void Py_XDecRefPrint(Object* object, StringObject* msg) {
+    // printf("%s", msg)
+    char* m = asciiStringToCString(msg);
+    printf("[%p] %s\n", object, m);
+    fflush(stdout);
+    free(m);
+
+    Py_XDECREF(object);
+}
+
+void Py_CondDecRef(Object* result, Object* a) {
+    if(result == NULL) {
+        return;
+    }
+}
+
+void DebugPrint(StringObject* msg) {
+    char* m = asciiStringToCString(msg);
+    printf("%s", m);
+    fflush(stdout);
+    free(m);
+}
+
+void DebugPrintPointer(void* ptr) {
+    printf("%p", ptr);
+    fflush(stdout);
+}
+
+void DebugPrintValue(Object* obj) {
+    if(obj == NULL) {
+        printf("%p [null value]", obj);
+        fflush(stdout);
+        return;
+    }
+    printf("%p [", obj);
+    fflush(stdout);
+    char* name = Rtti_name(obj->rtti);
+    printf("%s]", name);
+    free(name);
+    fflush(stdout);
+}
 
 #endif

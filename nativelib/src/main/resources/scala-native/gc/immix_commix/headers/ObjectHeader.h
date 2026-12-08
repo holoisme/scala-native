@@ -44,10 +44,15 @@ typedef struct ITableEntry {
 } ITableEntry;
 
 static int32_t FIELD_TY_BOOL   = 1;
-static int32_t FIELD_TY_LONG   = 2;
-static int32_t FIELD_TY_FLOAT  = 3;
-static int32_t FIELD_TY_STRING = 4;
-// static int32_t FIELD_TY_REF    = 5;
+static int32_t FIELD_TY_BYTE   = 2;
+static int32_t FIELD_TY_CHAR   = 3;
+static int32_t FIELD_TY_SHORT  = 4;
+static int32_t FIELD_TY_INT    = 5;
+static int32_t FIELD_TY_LONG   = 6;
+static int32_t FIELD_TY_FLOAT  = 7;
+static int32_t FIELD_TY_DOUBLE = 8;
+static int32_t FIELD_TY_STRING = 9;
+static int32_t FIELD_TY_REF    = 10;
 
 static int32_t FIELD_FLAG_CONST    = 1;
 
@@ -70,7 +75,7 @@ typedef struct PySlots {
 typedef struct Rtti {
     // Fields shared by all classes
 #ifdef USES_PYTHONABI
-    PyObject py;
+    PyVarObject py;
 #endif
     struct BaseRtti {
         word_t *cls;
@@ -101,7 +106,7 @@ typedef word_t *Field_t;
 
 typedef struct {
 #ifdef USES_PYTHONABI
-    PyObject py;
+    PyVarObject py;
 #endif
     Rtti *rtti;
 #ifdef USES_LOCKWORD
@@ -112,7 +117,7 @@ typedef struct {
 
 typedef struct {
 #ifdef USES_PYTHONABI
-    PyObject py;
+    PyVarObject py;
 #endif
     Rtti *rtti;
 #ifdef USES_LOCKWORD
@@ -130,7 +135,7 @@ typedef struct {
 typedef struct StringObject {
     // ObjectHeader
 #ifdef USES_PYTHONABI
-    PyObject py;
+    PyVarObject py;
 #endif
     Rtti *rtti;
 #ifdef USES_LOCKWORD
@@ -152,9 +157,13 @@ struct Chunk {
     Chunk *next;
 };
 
-static inline bool Object_IsArray(const Object *object) {
-    int32_t id = object->rtti->rt.id;
+static inline bool Rtti_IsArray(Rtti *rtti) {
+    int32_t id = rtti->rt.id;
     return __array_ids_min <= id && id <= __array_ids_max;
+}
+
+static inline bool Object_IsArray(const Object *object) {
+    return Rtti_IsArray(object->rtti);
 }
 
 static inline size_t Array_Stride(const ArrayHeader *header) {

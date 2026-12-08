@@ -22,22 +22,22 @@ static SlotEntry ALL_SLOTS[] = {
         .name = "java.lang.Object",
         .slots = java_lang_Object
     },
-    {
-        .name = "scala.scalanative.runtime.Array",
-        .slots = scala_scalanative_runtime_Array
-    },
-    {
-        .name = "scala.scalanative.runtime.IntArray",
-        .slots = scala_scalanative_runtime_IntArray
-    },
-    {
-        .name = "scala.Some",
-        .slots = scala_Some
-    },
-    {
-        .name = "scala.None$",
-        .slots = scala_None$
-    },
+    // {
+    //     .name = "scala.scalanative.runtime.Array",
+    //     .slots = scala_scalanative_runtime_Array
+    // },
+    // {
+    //     .name = "scala.scalanative.runtime.IntArray",
+    //     .slots = scala_scalanative_runtime_IntArray
+    // },
+    // {
+    //     .name = "scala.Some",
+    //     .slots = scala_Some
+    // },
+    // {
+    //     .name = "scala.None$",
+    //     .slots = scala_None$
+    // },
 
     {NULL}
 };
@@ -101,8 +101,11 @@ static Py_ssize_t scalanative_object_sq_length(Object *self) {
 }
 
 PyObject* scalanative_object_tp_call_with(Object *self, PyObject *args, Rtti* rtti) {
-    if(rtti->pySlots->meth_apply != NULL)
-        return rtti->pySlots->meth_apply((PyObject*) self, args);
+    if(rtti->pySlots->meth_apply != NULL) {
+        PyObject* result = rtti->pySlots->meth_apply((PyObject*) self, args);
+        Py_IncRef(result);
+        return result;
+    }
 
     if(rtti->superclass == NULL)
         return NULL;
@@ -136,16 +139,27 @@ static PyObject* scalanative_object_sq_item(Object *self, Py_ssize_t index) {
 
 static PyObject* scalanative_convertFieldToPy(word_t* field, int ty) {
     if(ty == FIELD_TY_BOOL) {
-        return PyBool_FromLong((long)field);
+        return PyBool_FromLong((long)*(int8_t*)&field);
+    } else if(ty == FIELD_TY_BYTE) {
+        return PyLong_FromSsize_t((ssize_t)*(int8_t*)&field);
+    } else if(ty == FIELD_TY_CHAR) {
+        return PyLong_FromSsize_t((ssize_t)*(int16_t*)&field);
+    } else if(ty == FIELD_TY_SHORT) {
+        return PyLong_FromSsize_t((ssize_t)*(int16_t*)&field);
+    } else if(ty == FIELD_TY_INT) {
+        return PyLong_FromSsize_t((ssize_t)*(int32_t*)&field);
     } else if(ty == FIELD_TY_LONG) {
         return PyLong_FromSsize_t((ssize_t)field);
     } else if(ty == FIELD_TY_FLOAT) {
+        return PyFloat_FromDouble(*(float*)&field);
+    } else if(ty == FIELD_TY_DOUBLE) {
         return PyFloat_FromDouble(*(double*)&field);
-    } else if(ty == FIELD_TY_STRING) {
-        if(field == NULL)
-            return Py_None;
-        return (PyObject*)field;
     }
+    // else if(ty == FIELD_TY_STRING) {
+    //     if(field == NULL)
+    //         return Py_None;
+    //     return (PyObject*)field;
+    // }
     // else if(ty == FIELD_TY_REF) {
     //     if(field == NULL)
     //         return Py_None;
@@ -158,53 +172,92 @@ static PyObject* scalanative_convertFieldToPy(word_t* field, int ty) {
     return (PyObject*)field;
 }
 
-static void scalanative_convertPyToField(PyObject* obj, int ty, Field_t* dest) {
+// TODO: add bound checks for numerical types
+static void scalanative_convertPyToField(PyObject* obj, int ty, Field_t* raw_dest) {
     if(ty == FIELD_TY_BOOL) {
+        int8_t* dest = (int8_t*)raw_dest;
         if(!PyBool_Check(obj)) {
-            PyErr_SetString(PyExc_TypeError, "Bad type: expecting a boolean");
+            PyErr_SetString(PyExc_TypeError, "Incorrect argument type: expecting a boolean");
             return;
         }
 
         if(Py_IsTrue(obj)) {
-            long v = 1;
-            *dest = *(Field_t*)&v;
+            *dest = 1;
         } else {
-            long v = 0;
-            *dest = *(Field_t*)&v;
+            *dest = 0;
         }
 
+        return;
+    } else if(ty == FIELD_TY_BYTE) {
+        int8_t* dest = (int8_t*)raw_dest;
+        if(!PyLong_Check(obj)) {
+            PyErr_SetString(PyExc_TypeError, "Incorrect argument type: expecting a byte");
+            return;
+        }
+
+        *dest = PyLong_AsLong(obj);
+        return;
+    } else if(ty == FIELD_TY_CHAR) {
+        int16_t* dest = (int16_t*)raw_dest;
+        if(!PyLong_Check(obj)) {
+            PyErr_SetString(PyExc_TypeError, "Incorrect argument type: expecting a char");
+            return;
+        }
+
+        *dest = PyLong_AsLong(obj);
         return;
     } else if(ty == FIELD_TY_LONG) {
+        int16_t* dest = (int16_t*)raw_dest;
         if(!PyLong_Check(obj)) {
-            PyErr_SetString(PyExc_TypeError, "Bad type: expecting a long");
+            PyErr_SetString(PyExc_TypeError, "Incorrect argument type: expecting a short");
             return;
         }
 
-        // return PyLong_AsLong(obj);
-        long v = PyLong_AsLong(obj);
-        *dest = *(Field_t*)&v;
+        *dest = PyLong_AsLong(obj);
+        return;
+    } else if(ty == FIELD_TY_INT) {
+        int32_t* dest = (int32_t*)raw_dest;
+        if(!PyLong_Check(obj)) {
+            PyErr_SetString(PyExc_TypeError, "Incorrect argument type: expecting an int");
+            return;
+        }
+
+        *dest = PyLong_AsLong(obj);
+        return;
+    } else if(ty == FIELD_TY_LONG) {
+        int64_t* dest = (int64_t*)raw_dest;
+        if(!PyLong_Check(obj)) {
+            PyErr_SetString(PyExc_TypeError, "Incorrect argument type: expecting a long");
+            return;
+        }
+
+        *dest = PyLong_AsLong(obj);
         return;
     } else if(ty == FIELD_TY_FLOAT) {
+        float* dest = (float*)raw_dest;
         if(!PyFloat_Check(obj) && !PyLong_Check(obj)) {
-            PyErr_SetString(PyExc_TypeError, "Bad type: expecting a float");
+            PyErr_SetString(PyExc_TypeError, "Incorrect argument type: expecting a float");
             return;
         }
 
-        // return PyFloat_FromDouble(*(double*)&field);
-        double v = PyFloat_AsDouble(obj);
-        *dest = *(Field_t*)&v;
+        *dest = PyFloat_AsDouble(obj);
+        return;
+    } else if(ty == FIELD_TY_DOUBLE) {
+        double* dest = (double*)raw_dest;
+        if(!PyFloat_Check(obj) && !PyLong_Check(obj)) {
+            PyErr_SetString(PyExc_TypeError, "Incorrect argument type: expecting a double");
+            return;
+        }
+
+        *dest = PyFloat_AsDouble(obj);
         return;
     } else if(ty == FIELD_TY_STRING) {
-        // if(field == NULL)
-        //     return Py_None;
-        // return (PyObject*)field;
-        // return (unsigned long)obj;
         if(PyUnicode_Check(obj)) {
             // todo
-            *dest = (Field_t)obj;
+            *raw_dest = (Field_t)obj;
         } else {
             // todo
-            *dest = (Field_t)obj;
+            *raw_dest = (Field_t)obj;
         }
         return;
     }
@@ -212,7 +265,15 @@ static void scalanative_convertPyToField(PyObject* obj, int ty, Field_t* dest) {
     //     return (unsigned long)obj;
     // }
 
-    *dest = (Field_t)obj;
+    *raw_dest = (Field_t)obj;
+}
+
+Field_t* getattr_offset(Object *self, PyField *field) {
+    // if(field->offset == 0) {
+    //     return self->fields;
+    // }
+
+    return (Field_t*)(((char*)self) + field->offset);
 }
 
 static PyObject* scalanative_object_getattro(Object *self, PyObject *name) {
@@ -222,8 +283,13 @@ static PyObject* scalanative_object_getattro(Object *self, PyObject *name) {
 
         while(field->name != NULL) {
             if(!strcmp(field->name, attr_name)) {
-                Field_t* field_value = self->fields + field->offset;
-                return scalanative_convertFieldToPy(*field_value, field->ty);
+                Field_t* field_value = getattr_offset(self, field);// self->fields + field->offset;
+                // printf("field %s addr = %p\n", field->name, field_value);
+                PyObject* result = scalanative_convertFieldToPy(*field_value, field->ty);
+                // printf("getattr result: %p\n", result);
+                // fflush(stdout);
+                Py_IncRef(result);
+                return result;
             }
             field += 1;
         }
@@ -244,7 +310,7 @@ static int scalanative_object_setattro(Object *self, PyObject *name, PyObject *v
                     return -1;
                 }
 
-                Field_t* field_value = self->fields + field->offset;
+                Field_t* field_value = getattr_offset(self, field);// self->fields + field->offset;
                 // *field_value = (Field_t)
                 scalanative_convertPyToField(value, field->ty, field_value);
                 // return scalanative_convertFieldToPy(*field_value, field->ty);
@@ -260,6 +326,19 @@ static int scalanative_object_setattro(Object *self, PyObject *name, PyObject *v
 
 PyType_Slot* scalanative_PyType_generateSlots(Rtti *rtti, const char *name) {
     PyType_Slot* entry = scalanative_PyType_findBaseSlots(rtti, name);
+
+    // TODO GC
+    PyType_Slot traverse_slot = { Py_tp_traverse, scalanative_tp_traverse };
+    entry = scalanative_PyType_addSlot(entry, traverse_slot);
+
+    PyType_Slot clear_slot = { Py_tp_clear, scalanative_tp_clear };
+    entry = scalanative_PyType_addSlot(entry, clear_slot);
+
+    PyType_Slot dealloc_slot = { Py_tp_dealloc, scalanative_tp_dealloc };
+    entry = scalanative_PyType_addSlot(entry, dealloc_slot);
+
+    PyType_Slot free_slot = { Py_tp_free, PyObject_GC_Del };
+    entry = scalanative_PyType_addSlot(entry, free_slot);
 
     if(rtti->pySlots != NULL) {
         if(rtti->pySlots->methods != NULL) {
@@ -277,7 +356,7 @@ PyType_Slot* scalanative_PyType_generateSlots(Rtti *rtti, const char *name) {
                     // fprintf(stdout, "  Yay! Found apply\n");
                     // fflush(stdout);
                     rtti->pySlots->meth_apply = methods->ml_meth;
-                } else if(!strcmp(methods->ml_name, "length")) {
+                } else if(!strcmp(methods->ml_name, "length") || !strcmp(methods->ml_name, "size")) {
                     rtti->pySlots->meth_length = methods->ml_meth;
                 }
                 methods += 1;
