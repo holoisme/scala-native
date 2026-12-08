@@ -8,28 +8,17 @@ import scala.scalanative.linker.Field
 import scala.scalanative.linker.ReachabilityAnalysis
 import scala.scalanative.linker.ScopeInfo
 import scala.scalanative.linker.Unavailable
-import scala.scalanative.nir.Type.Ptr
-import scala.scalanative.nir.Type.Bool
-import scala.scalanative.nir.Type.Size
-import scala.scalanative.nir.Type
-import scala.scalanative.nir.Type
-import scala.scalanative.nir.Type
-import scala.scalanative.nir.Type
-import scala.scalanative.nir.Type
-import scala.scalanative.nir.Type.Int128
-import scala.scalanative.nir.Type
 import scala.scalanative.nir.Type
 import scala.scalanative.nir.Type.ArrayValue
-import scala.scalanative.nir.Type.StructValue
-import scala.scalanative.nir.Type
-import scala.scalanative.nir.Type
-import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type.Bool
+import scala.scalanative.nir.Type.Int128
+import scala.scalanative.nir.Type.Ptr
 import scala.scalanative.nir.Type.Ref
-import scala.scalanative.nir.Type.Vararg
-import scala.scalanative.nir.Type
-import scala.scalanative.nir.Type.Virtual
+import scala.scalanative.nir.Type.Size
+import scala.scalanative.nir.Type.StructValue
 import scala.scalanative.nir.Type.Var
-import scala.scalanative.nir.Type
+import scala.scalanative.nir.Type.Vararg
+import scala.scalanative.nir.Type.Virtual
 import scala.scalanative.util.unreachable
 
 // scalafmt: { maxColumn = 120}
@@ -48,10 +37,15 @@ private[codegen] object Generate {
   implicit def reachabilityAnalysis(implicit meta: Metadata): ReachabilityAnalysis.Result = meta.analysis
 
   private val FIELD_TY_BOOL   = 1
-  private val FIELD_TY_LONG   = 2
-  private val FIELD_TY_FLOAT  = 3
-  private val FIELD_TY_STRING = 4
-  private val FIELD_TY_REF    = 5
+  private val FIELD_TY_BYTE   = 2
+  private val FIELD_TY_CHAR   = 3
+  private val FIELD_TY_SHORT  = 4
+  private val FIELD_TY_INT    = 5
+  private val FIELD_TY_LONG   = 6
+  private val FIELD_TY_FLOAT  = 7
+  private val FIELD_TY_DOUBLE = 8
+  private val FIELD_TY_STRING = 9
+  private val FIELD_TY_REF    = 10
 
   private val FIELD_FLAG_CONST = 1;
 
@@ -643,14 +637,41 @@ private[codegen] object Generate {
 
       val fields = pythonFieldsFor(cls)
 
+      val layout = meta.layout(cls)
+
       val fieldEntries: Seq[nir.Val] =
         fields.flatMap { case (pythonName, fields) =>
-            fields.map(field => pythonFieldValue(pythonName, field.index, field.ty match {
-            	case Bool => FIELD_TY_BOOL
-            	case Size | Type.Char | Type.Byte | Type.Short | Type.Int | Type.Long | Int128 => FIELD_TY_LONG
-            	case Type.Float | Type.Double => FIELD_TY_FLOAT
-            	case _ => FIELD_TY_REF
-            }, if(field.attrs.isFinal || field.isConst) { FIELD_FLAG_CONST } else { 0 }))
+            fields.map(field => {
+              val fieldIndex = layout.entries.indexOf(field)
+
+              // Absolute offset from object start (including header)
+              // val absOffset: Long = layout.layout.tys(fieldIndex).offset
+
+              // Offset of the first non-header field (equals the header size + alignment padding)
+              // val headerBytes: Long = layout.layout.fieldOffsets(meta)(fieldIndex)
+              // Or if you only have the header types: MemoryLayout(ObjectHeader.layout).size
+
+              pythonFieldValue(
+                pythonName,
+                layout.layout.fieldOffsets(meta)(fieldIndex).toInt,
+                // layout.layout.tys(layout.entries.indexOf(field)).offset.toInt,
+                field.ty match {
+                  case Bool => FIELD_TY_BOOL
+                  case Type.Char => FIELD_TY_CHAR
+                  case Type.Byte => FIELD_TY_BYTE
+                  case Type.Short => FIELD_TY_SHORT
+                  case Type.Int => FIELD_TY_INT
+                  case Size | Type.Long | Int128 => FIELD_TY_LONG
+                  case Type.Float => FIELD_TY_FLOAT
+                  case Type.Double => FIELD_TY_DOUBLE
+                  
+                  // case Size | Type.Char | Type.Byte | Type.Short | Type.Int | Type.Long | Int128 => FIELD_TY_LONG
+                  // case Type.Float | Type.Double => FIELD_TY_FLOAT
+                  case _ => FIELD_TY_REF
+                },
+                if(field.attrs.isFinal || field.isConst) { FIELD_FLAG_CONST } else { 0 }
+              )
+            })
         } :+ PyFieldTerminator
 
       if (!buf.exists(_.name == PyTupleSizeDecl.name))
@@ -679,7 +700,6 @@ private[codegen] object Generate {
         nir.Val.ArrayValue(PyFieldTy, fieldEntries)
       )(cls.position)
 
-      // PySlots contains one pointer: methods.
       val slotsValue = nir.Val.StructValue(
           Seq(
               nir.Val.Global(methodArrayName, nir.Type.Ptr),
@@ -704,8 +724,8 @@ private[codegen] object Generate {
            	case Int128 => 92
            	case Type.Float => 91
            	case Type.Double => 90
-            // case Type.Ref(r, e, n) if r.id => 0
-            case nir.Type.Ref(name, _, _) if name.id == "java.lang.Object" => 0
+           	// case Type.Ref(r, e, n) if r.id => 0
+           	case nir.Type.Ref(name, _, _) if name.id == "java.lang.Object" => 0
            	case other => 1
         }).sum
     }
@@ -725,8 +745,8 @@ private[codegen] object Generate {
         	case Type.Short => LongRange(Short.MinValue, Short.MaxValue)
         	case Type.Int => LongRange(Int.MinValue, Int.MaxValue)
         	case Type.Long => LongRange(Long.MinValue, Long.MaxValue)
-            case Type.Size => LongRange(Long.MinValue, Long.MaxValue)
-            case _ => unreachable
+        	case Type.Size => LongRange(Long.MinValue, Long.MaxValue)
+        	case _ => unreachable
         }))
 
       case nir.Type.Float | nir.Type.Double =>
