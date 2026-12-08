@@ -3,24 +3,26 @@ package scala.scalanative
 package codegen
 
 import scala.collection.mutable
-
 import scala.scalanative.nir.InstructionBuilder
 import scala.scalanative.nir.Type.Ptr as rttiObj
+
 import scalanative.interflow.UseDef.eliminateDeadCode
 import scalanative.linker.*
-import scalanative.nir.ControlFlow.{Block, Graph}
-import scalanative.util.{ScopedVar, unsupported}
-
-// import scalanative.codegen.CommonMemoryLayouts
+import scalanative.nir.ControlFlow.Block
+import scalanative.nir.ControlFlow.Graph
+import scalanative.util.ScopedVar
+import scalanative.util.unsupported
 
 private[scalanative] object Lower {
 
   def apply(
       defns: Seq[nir.Defn]
-  )(implicit meta: Metadata, logger: build.Logger): Seq[nir.Defn] =
-    (new Impl).onDefns(defns)
+  )(implicit meta: Metadata, logger: build.Logger): Seq[nir.Defn] = {
+    val ownershipPlans = PyRefCounting.analyze(defns)
+    (new Impl(ownershipPlans)).onDefns(defns)
+  }
 
-  private final class Impl(implicit meta: Metadata, logger: build.Logger) extends nir.Transform {
+  private final class Impl(ownershipPlans: PyRefCounting.Plans)(implicit meta: Metadata, logger: build.Logger) extends nir.Transform {
     import meta._
     import meta.layouts.{ArrayHeader, ClassRtti, ITable, Rtti}
 
@@ -54,6 +56,7 @@ private[scalanative] object Lower {
     private val currentDefnGraph = new util.ScopedVar[Graph]
     private implicit val currentDefn: util.ScopedVar[nir.Defn.Define] = new util.ScopedVar()
     private implicit val intrinsicMethods: util.ScopedVar[mutable.Map[nir.Local, IntrinsicCall]] = new util.ScopedVar()
+    private val currentOwnershipPlan = new util.ScopedVar[PyRefCounting.MethodPlan]
     private val blockInfo = mutable.Map.empty[Block, BlockInfo]
     private var currentBlock: Block = _
     private def getCurrentBlockInfo: BlockInfo = {
@@ -124,6 +127,24 @@ private[scalanative] object Lower {
         nir.Next.Unwind(exc, nir.Next.Label(handler, Seq(exc)))
       }
 
+    private def emitOwnershipActions(
+        buf: nir.InstructionBuilder,
+        actions: Seq[PyRefCounting.Action]
+    )(implicit
+        pos: nir.SourcePosition,
+        scopeId: nir.ScopeId
+    ): Unit =
+      actions.foreach {
+        case PyRefCounting.Action.IncRef(value, _) =>
+          incref(buf, value)
+
+        case PyRefCounting.Action.DecRef(value, _) =>
+          decref(buf, value)
+
+        case PyRefCounting.Action.Transfer(_, _) =>
+          ()
+      }
+
     override def onDefns(defns: Seq[nir.Defn]): Seq[nir.Defn] = {
       val buf = mutable.UnrolledBuffer.empty[nir.Defn]
 
@@ -148,10 +169,18 @@ private[scalanative] object Lower {
 
     override def onDefn(defn: nir.Defn): nir.Defn = defn match {
       case defn: nir.Defn.Define =>
+        val plan = ownershipPlans.methods.getOrElse(
+          defn.name,
+          throw new IllegalStateException(
+            s"Missing Python ownership plan for ${defn.name}"
+          )
+        )
+
         val nir.Type.Function(_, ty) = defn.ty
         ScopedVar.scoped(
           fresh := nir.Fresh(defn.insts),
           currentDefn := defn,
+          currentOwnershipPlan := plan,
           currentDefnGraph := Graph(defn.insts),
           intrinsicMethods := mutable.Map.empty
         ) {
@@ -929,6 +958,26 @@ private[scalanative] object Lower {
         // Intrinsic method for LLVM codegen
         buf.call(GCYieldSig, GCYield, Nil, nir.Next.None)
       }
+    }
+
+    private def incref(
+        buf: nir.InstructionBuilder,
+        value: nir.Val
+    )(implicit
+        srcPosition: nir.SourcePosition,
+        scopeId: nir.ScopeId
+    ): Unit = {
+      buf.call(Lower.PyXIncRefSig, Lower.PyXIncRef, Seq(genVal(buf, value)), nir.Next.None)
+    }
+
+    private def decref(
+        buf: nir.InstructionBuilder,
+        value: nir.Val
+    )(implicit
+        srcPosition: nir.SourcePosition,
+        scopeId: nir.ScopeId
+    ): Unit = {
+      buf.call(Lower.PyXDecRefSig, Lower.PyXDecRef, Seq(genVal(buf, value)), nir.Next.None)
     }
 
     // Fastpath lookup for itable entry calculated based on input traitId
@@ -2734,6 +2783,18 @@ private[scalanative] object Lower {
     GC.member(nir.Sig.Extern("scalanative_GC_set_mutator_thread_state")),
     nir.Type.Ptr
   )
+  
+  val PyXIncRefName = extern("Py_XIncRef")
+  val PyXIncRefSig =
+    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+  val PyXIncRef =
+    nir.Val.Global(PyXIncRefName, nir.Type.Ptr)
+
+  val PyXDecRefName = extern("Py_XDecRef")
+  val PyXDecRefSig =
+    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+  val PyXDecRef =
+    nir.Val.Global(PyXDecRefName, nir.Type.Ptr)
 
   private val RuntimeVirtualThread = nir.Global.Top("scala.scalanative.runtime.VirtualThread")
   private val RuntimeBlockerModule = nir.Global.Top("scala.scalanative.runtime.Blocker$")
@@ -2778,6 +2839,8 @@ private[scalanative] object Lower {
     buf += externDecl(TraitDispatchSlowpathName, TraitDispatchSlowpathSig)
     buf += externDecl(CheckStackOverflowGuardsName, CheckStackOverflowGuardsSig)
     buf += externDecl(ClassHasTraitSlowpathName, ClassHasTraitSlowpathSig)
+    buf += externDecl(PyXIncRefName, PyXIncRefSig)
+    buf += externDecl(PyXDecRefName, PyXDecRefSig)
     buf.toSeq
   }
 
@@ -2817,6 +2880,8 @@ private[scalanative] object Lower {
       buf += RuntimeBlockerBeginName
       buf += RuntimeBlockerEndName
     }
+    buf += PyXIncRefName
+    buf += PyXDecRefName
     buf.toSeq
   }
 
