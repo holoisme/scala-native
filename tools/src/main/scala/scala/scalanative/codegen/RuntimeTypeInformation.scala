@@ -1,9 +1,7 @@
 package scala.scalanative
 package codegen
 
-import scalanative.linker.Class
-import scalanative.linker.ScopeInfo
-import scalanative.linker.Trait
+import scalanative.linker.{Class, ScopeInfo, Trait}
 import scalanative.util.unreachable
 
 private[codegen] class RuntimeTypeInformation(info: ScopeInfo)(implicit
