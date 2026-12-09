@@ -208,7 +208,11 @@ private[codegen] object Generate {
     declareCFunction("PyLong_AsSsize_t", PyLongAsSsizeSig)
     declareCFunction("PyLong_AsVoidPtr", PyLongAsVoidPtrSig)
     declareCFunction("PyTuple_Size", PyTupleSizeSig)
-    declareCFunction("Py_IncRef", PyXIncRefSig)
+    declareCFunction("Py_IncRef", PyIncRefSig)
+
+    declareCFunction("scalanative_Py_XIncRef", PyXIncRefSig)
+    declareCFunction("scalanative_Py_XDecRef", PyXDecRefSig)
+
     declareCFunction("scalanative_python_no_matching_overload", PythonNoMatchingOverloadSig)
 
     private def collectStringLiterals(): Seq[nir.Val.String] = {
@@ -458,7 +462,7 @@ private[codegen] object Generate {
            * as Python int or str.
            */
           val ret = emit(Op.Conv(Conv.Bitcast, ref, item))
-          cCall(PyXIncRefDecl, Seq(ret))
+          cCall(PyIncRefDecl, Seq(ret))
           ret
 
         case nothing if Type.isNothing(nothing) =>
@@ -1618,7 +1622,7 @@ private[codegen] object Generate {
     )
   }
 
-  private object PythonHelper {
+  object PythonHelper {
 
     private def cFunction(name: String, args: Seq[nir.Type], ret: nir.Type): nir.Defn.Declare =
       nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), extern(name), nir.Type.Function(args, ret))
@@ -1690,9 +1694,17 @@ private[codegen] object Generate {
     val PyTupleSizeSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Size)
     val PyTupleSizeDecl = nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PyTupleSizeName, PyTupleSizeSig)
 
-    val PyXIncRefName = extern("Py_IncRef")
+    val PyIncRefName = extern("Py_IncRef")
+    val PyIncRefSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+    val PyIncRefDecl = nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PyIncRefName, PyIncRefSig)
+
+    val PyXIncRefName = extern("scalanative_Py_XIncRef")
     val PyXIncRefSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
     val PyXIncRefDecl = nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PyXIncRefName, PyXIncRefSig)
+
+    val PyXDecRefName = extern("scalanative_Py_XDecRef")
+    val PyXDecRefSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+    val PyXDecRefDecl = nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PyXDecRefName, PyXDecRefSig)
 
     val PythonNoMatchingOverloadName = extern("scalanative_python_no_matching_overload")
     val PythonNoMatchingOverloadSig = nir.Type.Function(Seq.empty, nir.Type.Ptr)

@@ -1,4 +1,5 @@
 
+#include <string.h>
 #if defined(SCALANATIVE_GC_PYTHON)
 
 // sscanf and getEnv is deprecated in WinCRT, disable warnings
@@ -42,12 +43,21 @@ __attribute__((used)) void _scalanative_printMetrics() {
             char *name = Rtti_name(element->rtti);
             if (Object_IsArray(element)) {
                 ArrayHeader *arr = (ArrayHeader *)element;
-                printf("    array %s [%zu] at %p (len = %d)\n", name, refcnt,
+                printf("    array %s [%zu] at %p (len = %d)", name, refcnt,
                        element, arr->length);
+
+                if (!strcmp(name, "scala.scalanative.runtime.CharArray")) {
+                    char *content = charArrayToCString((CharArray *)arr);
+                    printf("\t\"%s\"", content);
+                    free(content);
+                }
+
+                printf("\n");
             } else {
                 printf("    %s [%zu] at %p\n", name, refcnt, element);
             }
             free(name);
+            fflush(stdout);
         }
     }
 }
@@ -210,7 +220,7 @@ void *scalanative_GC_alloc(Rtti *info, size_t _size) {
         return NULL;
     }
 
-    Py_SET_REFCNT(alloc, 0);
+    // Py_SET_REFCNT(alloc, 0);
 
     if (scalanative_is_constant_Rtti(info)) {
         Py_INCREF(alloc);
@@ -295,7 +305,7 @@ void *scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
         return NULL;
     }
 
-    Py_SET_REFCNT(alloc, 0);
+    // Py_SET_REFCNT(alloc, 0);
 
     // PyObject_GC_NewVar initializes PyObject_VAR_HEAD, but does not zero the
     // rest
@@ -409,9 +419,22 @@ int PyUnicode_Check_fn(PyObject *object) { return PyUnicode_Check(object); }
 
 int scalanative_checkObjectType(PyObject *object, PyObject *cls);
 
-void Py_XIncRef(Object *object) { Py_XINCREF(object); }
+__attribute__((used, noinline)) void Py_XIncRef(Object *object) {
+    Py_XINCREF(object);
+}
+__attribute__((used, noinline)) void Py_XDecRef(Object *object) {
+    Py_XDECREF(object);
+}
 
-void Py_XIncRefPrint(Object *object, StringObject *msg) {
+__attribute__((used, noinline)) void scalanative_Py_XIncRef(Object *object) {
+    Py_XINCREF(object);
+}
+__attribute__((used, noinline)) void scalanative_Py_XDecRef(Object *object) {
+    Py_XDECREF(object);
+}
+
+__attribute__((used, noinline)) void
+scalanative_Py_XIncRefPrint(Object *object, StringObject *msg) {
     char *m = asciiStringToCString(msg);
     printf("[%p] %s\n", object, m);
     fflush(stdout);
@@ -420,9 +443,8 @@ void Py_XIncRefPrint(Object *object, StringObject *msg) {
     Py_XINCREF(object);
 }
 
-void Py_XDecRef(Object *object) { Py_XDECREF(object); }
-
-void Py_XDecRefPrint(Object *object, StringObject *msg) {
+__attribute__((used, noinline)) void
+scalanative_Py_XDecRefPrint(Object *object, StringObject *msg) {
     // printf("%s", msg)
     char *m = asciiStringToCString(msg);
     printf("[%p] %s\n", object, m);
@@ -438,19 +460,19 @@ void Py_CondDecRef(Object *result, Object *a) {
     }
 }
 
-void DebugPrint(StringObject *msg) {
+void scalanative_DebugPrint(StringObject *msg) {
     char *m = asciiStringToCString(msg);
     printf("%s", m);
     fflush(stdout);
     free(m);
 }
 
-void DebugPrintPointer(void *ptr) {
+void scalanative_DebugPrintPointer(void *ptr) {
     printf("%p", ptr);
     fflush(stdout);
 }
 
-void DebugPrintValue(Object *obj) {
+void scalanative_DebugPrintValue(Object *obj) {
     if (obj == NULL) {
         printf("%p [null value]", obj);
         fflush(stdout);

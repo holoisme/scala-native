@@ -2,18 +2,15 @@
 package scala.scalanative
 package codegen
 
-import sbt.util.ShowLines.ShowLinesOp
-
 import scala.collection.mutable
-import scala.scalanative.nir.InstructionBuilder
-import scala.scalanative.nir.Type.Ptr as rttiObj
 
+import scala.scalanative.codegen.Generate.PythonHelper
+import scala.scalanative.nir.Type.Ptr as rttiObj
+import scala.scalanative.nir.{InstructionBuilder, SourcePosition}
 import scalanative.interflow.UseDef.eliminateDeadCode
 import scalanative.linker.*
-import scalanative.nir.ControlFlow.Block
-import scalanative.nir.ControlFlow.Graph
-import scalanative.util.ScopedVar
-import scalanative.util.unsupported
+import scalanative.nir.ControlFlow.{Block, Graph}
+import scalanative.util.{ScopedVar, unsupported}
 
 private[scalanative] object Lower {
 
@@ -137,14 +134,14 @@ private[scalanative] object Lower {
         scopeId: nir.ScopeId
     ): Unit =
       actions.foreach {
-        case PyRefCounting.Action.IncRef(value, _) =>
-          incref(buf, value)
+        case PyRefCounting.Action.IncRef(value, tok, msg) =>
+          incref(buf, value, msg + f" <tok:${tok.id}>")
 
-        case PyRefCounting.Action.DecRef(value, _) =>
-          decref(buf, value)
+        case PyRefCounting.Action.DecRef(value, tok, msg) =>
+          decref(buf, value, msg + f" <tok:${tok.id}>")
 
-        case PyRefCounting.Action.Transfer(_, _) =>
-          ()
+        case PyRefCounting.Action.Transfer(value, tok, msg) =>
+          debug(buf, msg + f" <tok:${tok.id}>" + f" (${value.show})\n")
       }
 
     override def onDefns(defns: Seq[nir.Defn]): Seq[nir.Defn] = {
@@ -166,6 +163,10 @@ private[scalanative] object Lower {
           buf += charsVar
           buf += stringVar
       }
+
+      // buf += nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PyXIncRefName, PyXIncRefSig)(SourcePosition.NoPosition)
+      // buf += nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), PyXDecRefName, PyXDecRefSig)(SourcePosition.NoPosition)
+
       buf.toSeq
     }
 
@@ -276,7 +277,6 @@ private[scalanative] object Lower {
 
       implicit var lastScopeId: nir.ScopeId = nir.ScopeId.TopLevel
 
-
       def ownershipPoint: PyRefCounting.ProgramPoint =
         PyRefCounting.ProgramPoint(currentBlock.id, currentInstructionIndex)
 
@@ -289,7 +289,6 @@ private[scalanative] object Lower {
           emitOwnershipActions(buf, actions)(inst.pos, lastScopeId)
         }
       }
-
 
       def edgeDestination(next: nir.Next): nir.Next =
         next match {
@@ -435,7 +434,6 @@ private[scalanative] object Lower {
             other
         }
 
-
       insts.tail.foreach { inst =>
         val point = ownershipPoint
 
@@ -579,7 +577,7 @@ private[scalanative] object Lower {
             }
 
             buf += nir.Inst.Jump(rewriteNext(next, redirects))
-          
+
           case inst @ nir.Inst.If(value, thenp, elsep) =>
             implicit val pos: nir.SourcePosition = inst.pos
 
@@ -629,9 +627,6 @@ private[scalanative] object Lower {
                 )(inst.pos)
               }
 
-            buf += inst
-
-          case inst =>
             buf += inst
         }
 
@@ -692,7 +687,10 @@ private[scalanative] object Lower {
     }
 
     override def onVal(value: nir.Val): nir.Val = value match {
-      case nir.Val.ClassOf(_) =>
+      case nir.Val.ClassOf(t) =>
+        println("on val Lowering ClassOf please")
+        println(currentDefn.get.name.show)
+        println(value, t)
         util.unsupported("Lowering ClassOf needs nir.InstructionBuilder")
       case nir.Val.Global(ScopeRef(node), _) =>
         rtti(node).const
@@ -710,6 +708,8 @@ private[scalanative] object Lower {
       value match {
         case nir.Val.ClassOf(ScopeRef(node)) =>
           rtti(node).const
+        case nir.Val.ClassOf(t) =>
+          util.unsupported(f"unsupported ClassOf value (needs scopeRef), instead got ${t.show}")
         case nir.Val.Const(v) =>
           nir.Val.Const(genVal(buf, v))
         case nir.Val.StructValue(values) =>
@@ -1066,12 +1066,14 @@ private[scalanative] object Lower {
         n: nir.Local,
         op: nir.Op.Fieldstore
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId) = {
-      val nir.Op.Fieldstore(ty, obj, name, value) = op
+      val nir.Op.Fieldstore(ty, obj, name, v) = op
       val field = name match {
         case FieldRef(_, field) => field
         case _                  =>
           throw new LinkingException(s"Metadata for field '$name' not found")
       }
+
+      val value = genVal(buf, v)
 
       // No explicit memory order for store of final field,
       // all final fields are published with release fence when existing the constructor
@@ -1276,24 +1278,36 @@ private[scalanative] object Lower {
       }
     }
 
-    private def incref(
+    private def debug(
         buf: nir.InstructionBuilder,
-        value: nir.Val
+        msg: String
     )(implicit
         srcPosition: nir.SourcePosition,
         scopeId: nir.ScopeId
     ): Unit = {
-      buf.call(Lower.PyXIncRefSig, Lower.PyXIncRef, Seq(genVal(buf, value)), nir.Next.None)
+      buf.call(DebugPrintSig, DebugPrint, Seq(genVal(buf, nir.Val.String(msg))), nir.Next.None)
+    }
+
+    private def incref(
+        buf: nir.InstructionBuilder,
+        value: nir.Val,
+        msg: String
+    )(implicit
+        srcPosition: nir.SourcePosition,
+        scopeId: nir.ScopeId
+    ): Unit = {
+      buf.call(PyXIncRefPrintSig, PyXIncRefPrint, Seq(genVal(buf, value), genVal(buf, nir.Val.String(msg + f" (${value.show})"))), nir.Next.None)
     }
 
     private def decref(
         buf: nir.InstructionBuilder,
-        value: nir.Val
+        value: nir.Val,
+        msg: String
     )(implicit
         srcPosition: nir.SourcePosition,
         scopeId: nir.ScopeId
     ): Unit = {
-      buf.call(Lower.PyXDecRefSig, Lower.PyXDecRef, Seq(genVal(buf, value)), nir.Next.None)
+      buf.call(PyXDecRefPrintSig, PyXDecRefPrint, Seq(genVal(buf, value), genVal(buf, nir.Val.String(msg + f" (${value.show})"))), nir.Next.None)
     }
 
     def storeManagedReference(
@@ -1306,7 +1320,7 @@ private[scalanative] object Lower {
         scopeId: nir.ScopeId
     ): Unit = {
       // Keep the incoming value alive independently of its source local.
-      incref(buf, value)
+      incref(buf, value, (f"Incrementing stored reference"))
 
       // Read the reference currently owned by the slot.
       val oldValue = loadOld
@@ -1315,7 +1329,7 @@ private[scalanative] object Lower {
       storeNew
 
       // Release the slot's previous ownership.
-      decref(buf, oldValue)
+      decref(buf, oldValue, (f"Decrementing previously stored reference"))
     }
 
     // Fastpath lookup for itable entry calculated based on input traitId
@@ -1406,7 +1420,9 @@ private[scalanative] object Lower {
         "scalanative_GC_alloc_large",
         "scalanative_GC_alloc_array",
         "memcpy",
-        "errno"
+        "errno",
+        "scalanative_Py_XIncRef",
+        "scalanative_Py_XDecRef"
       ).map(nir.Sig.Extern(_).mangled)
       nonBlocking ++= Set(
         GCYieldName.sig,
@@ -2372,9 +2388,9 @@ private[scalanative] object Lower {
         n: nir.Local,
         op: nir.Op.Arraystore
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
-      val nir.Op.Arraystore(ty, arr, idx, v) = op
+      val nir.Op.Arraystore(ty, arr, idx, value) = op
       val len = fresh()
-      val value = genVal(buf, v)
+      // val value = genVal(buf, v)
 
       genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
       genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
@@ -2604,9 +2620,10 @@ private[scalanative] object Lower {
 //     }
 //
     private def stringGlobalId(value: String): String =
-      value.iterator
-        .map(ch => Integer.toHexString(ch.toInt))
-        .mkString("s", "_", "")
+      value.replaceAll("[^a-zA-Z0-9]", "_")
+    // value.iterator
+    //   .map(ch => Integer.toHexString(ch.toInt))
+    //   .mkString("s", "_", "")
 
 //     def genStringVal(value: String): nir.Val = {
 //       val StringCls = ClassRef.unapply(nir.Rt.StringName).get
@@ -2866,9 +2883,6 @@ private[scalanative] object Lower {
 
   val largeAllocName = extern("scalanative_GC_alloc_large")
   val largeAlloc = nir.Val.Global(largeAllocName, allocSig)
-
-  val setupPytonRTTIName = extern("scalanative_setupPythonRTTI")
-  val setupPytonRTTI = nir.Val.Global(largeAllocName, allocSig)
 
   val SafeZone =
     nir.Type.Ref(nir.Global.Top("scala.scalanative.memory.SafeZone"))
@@ -3157,17 +3171,28 @@ private[scalanative] object Lower {
     nir.Type.Ptr
   )
 
-  val PyXIncRefName = extern("Py_XIncRef")
-  val PyXIncRefSig =
-    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
-  val PyXIncRef =
-    nir.Val.Global(PyXIncRefName, nir.Type.Ptr)
+  // private def externPy(id: String): nir.Global.Member =
+  //   nir.Global.Member(nir.Global.Top("py"), nir.Sig.Extern(id))
 
-  val PyXDecRefName = extern("Py_XDecRef")
-  val PyXDecRefSig =
-    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
-  val PyXDecRef =
-    nir.Val.Global(PyXDecRefName, nir.Type.Ptr)
+  val PyXIncRefName = extern("scalanative_Py_XIncRef")
+  val PyXIncRefSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+  val PyXIncRef = nir.Val.Global(PyXIncRefName, nir.Type.Ptr)
+
+  val PyXDecRefName = extern("scalanative_Py_XDecRef")
+  val PyXDecRefSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+  val PyXDecRef = nir.Val.Global(PyXDecRefName, nir.Type.Ptr)
+
+  val PyXIncRefPrintName = extern("scalanative_Py_XIncRefPrint")
+  val PyXIncRefPrintSig = nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr), nir.Type.Unit)
+  val PyXIncRefPrint = nir.Val.Global(PyXIncRefPrintName, nir.Type.Ptr)
+
+  val PyXDecRefPrintName = extern("scalanative_Py_XDecRefPrint")
+  val PyXDecRefPrintSig = nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr), nir.Type.Unit)
+  val PyXDecRefPrint = nir.Val.Global(PyXDecRefPrintName, nir.Type.Ptr)
+
+  val DebugPrintName = extern("scalanative_DebugPrint")
+  val DebugPrintSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+  val DebugPrint = nir.Val.Global(DebugPrintName, nir.Type.Ptr)
 
   private val RuntimeVirtualThread = nir.Global.Top("scala.scalanative.runtime.VirtualThread")
   private val RuntimeBlockerModule = nir.Global.Top("scala.scalanative.runtime.Blocker$")
@@ -3214,6 +3239,9 @@ private[scalanative] object Lower {
     buf += externDecl(ClassHasTraitSlowpathName, ClassHasTraitSlowpathSig)
     buf += externDecl(PyXIncRefName, PyXIncRefSig)
     buf += externDecl(PyXDecRefName, PyXDecRefSig)
+    buf += externDecl(PyXIncRefPrintName, PyXIncRefPrintSig)
+    buf += externDecl(PyXDecRefPrintName, PyXDecRefPrintSig)
+    buf += externDecl(DebugPrintName, DebugPrintSig)
     buf.toSeq
   }
 
@@ -3253,8 +3281,8 @@ private[scalanative] object Lower {
       buf += RuntimeBlockerBeginName
       buf += RuntimeBlockerEndName
     }
-    buf += PyXIncRefName
-    buf += PyXDecRefName
+    // buf += PyXIncRefName
+    // buf += PyXDecRefName
     buf.toSeq
   }
 

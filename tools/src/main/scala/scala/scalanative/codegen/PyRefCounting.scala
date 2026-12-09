@@ -29,18 +29,21 @@ private[codegen] object PyRefCounting {
   object Action {
     final case class IncRef(
         value: Val,
-        token: Token
+        token: Token,
+        msg: String
     ) extends Action
 
     final case class DecRef(
         value: Val,
-        token: Token
+        token: Token,
+        msg: String
     ) extends Action
 
     // Ownership leaves this method. The caller/runtime becomes responsible.
     final case class Transfer(
         value: Val,
-        token: Token
+        token: Token,
+        msg: String
     ) extends Action
   }
 
@@ -90,8 +93,14 @@ private[codegen] object PyRefCounting {
     }
 
     ty match {
+      case Type.Ref(name, _, _) => {
+        !name.id.endsWith("$")
+      }
       case t: Type.RefKind => {
         if (t.className == PtrClass) {
+          return false
+        }
+        if (t.className.id.endsWith("$")) {
           return false
         }
         true
@@ -447,10 +456,15 @@ private[codegen] object PyRefCounting {
       )
 
       val mappedArgs =
-        target.params.zip(args).iterator.collect {
-          case (param, arg) if live.contains(param.id) =>
-            localOf(arg)
-        }.flatten.toSet
+        target.params
+          .zip(args)
+          .iterator
+          .collect {
+            case (param, arg) if live.contains(param.id) =>
+              localOf(arg)
+          }
+          .flatten
+          .toSet
 
       val exceptionId = unwindLocal(next).map(_.id).toSet
 
@@ -469,7 +483,11 @@ private[codegen] object PyRefCounting {
         .toSeq
         .sortBy(_.id)
         .map { local =>
-          Action.DecRef(Val.Local(local, localTypes(local)), tokens(local))
+          Action.DecRef(
+            Val.Local(local, localTypes(local)),
+            tokens(local),
+            "Decref set of locals"
+          )
         }
 
     def transferReturn(
@@ -481,13 +499,20 @@ private[codegen] object PyRefCounting {
       } else {
         value match {
           case Val.Local(local, _) if ownedLocals.contains(local) =>
-            Seq(Action.Transfer(value, tokens(local)))
+            Seq(
+              Action.Transfer(
+                value,
+                tokens(local),
+                "transfer return (already owned)"
+              )
+            )
 
           case _ =>
             val token = freshToken()
             Seq(
-              Action.IncRef(value, token),
-              Action.Transfer(value, token)
+              Action
+                .IncRef(value, token, "incrementing before return (not owned)"),
+              Action.Transfer(value, token, "transfer return")
             )
         }
       }
@@ -528,7 +553,7 @@ private[codegen] object PyRefCounting {
                         s"Missing ownership token for block parameter ${param.id}"
                       )
                     )
-                    actions += Action.IncRef(arg, token)
+                    actions += Action.IncRef(arg, token, "out edge incref")
                   }
               }
 
@@ -608,11 +633,15 @@ private[codegen] object PyRefCounting {
               // argument for the duration of the call.
               val callTokens =
                 op match {
-                  case Op.Call(_, _, args) =>
+                  case Op.Call(_, m, args) =>
                     args.zipWithIndex.collect {
                       case (arg, argIndex) if isManaged(arg) =>
                         val token = freshToken()
-                        before += Action.IncRef(arg, token)
+                        before += Action.IncRef(
+                          arg,
+                          token,
+                          s"Incrementing protected arg while calling ${m.show}"
+                        )
                         (arg, token)
                     }
 
@@ -626,7 +655,8 @@ private[codegen] object PyRefCounting {
                 case Some(DefinitionOwnership.BorrowedResult) =>
                   after += Action.IncRef(
                     Val.Local(id, op.resty),
-                    tokens(id)
+                    tokens(id),
+                    "Incrementing borrowed result from call"
                   )
 
                 case _ =>
@@ -636,7 +666,11 @@ private[codegen] object PyRefCounting {
               // Normal return from a call releases its temporary argument refs.
               callTokens.foreach {
                 case (arg, token) =>
-                  after += Action.DecRef(arg, token)
+                  after += Action.DecRef(
+                    arg,
+                    token,
+                    "Decrementing releasing arg"
+                  )
               }
 
               val liveBefore =
@@ -669,7 +703,11 @@ private[codegen] object PyRefCounting {
 
                 callTokens.foreach {
                   case (arg, token) =>
-                    exceptional += Action.DecRef(arg, token)
+                    exceptional += Action.DecRef(
+                      arg,
+                      token,
+                      "Decrementing unwind release argument"
+                    )
                 }
 
                 exceptional ++= decRefs(liveBefore -- handlerLive)
@@ -738,10 +776,15 @@ private[codegen] object PyRefCounting {
       )
 
       val mappedArgs =
-        target.params.zip(args).iterator.collect {
-          case (param, arg) if targetLive.contains(param.id) =>
-            localOf(arg)
-        }.flatten.toSet
+        target.params
+          .zip(args)
+          .iterator
+          .collect {
+            case (param, arg) if targetLive.contains(param.id) =>
+              localOf(arg)
+          }
+          .flatten
+          .toSet
 
       val exceptionId = unwindLocal(next).map(_.id).toSet
 

@@ -224,8 +224,7 @@ static inline Field_t Field_allignedLockRef(const Field_t field) {
 //     return buf;
 // }
 
-static char *asciiStringToCString(StringObject *string) {
-    CharArray *strChars = string->value;
+static char *charArrayToCString(CharArray *strChars) {
     int nameLength = strChars->header.length;
     char *buf = calloc(nameLength + 1, sizeof(char));
     for (int i = 0; i < nameLength; i++) {
@@ -233,6 +232,10 @@ static char *asciiStringToCString(StringObject *string) {
     }
     buf[nameLength] = 0;
     return buf;
+}
+
+static char *asciiStringToCString(StringObject *string) {
+    return charArrayToCString(string->value);
 }
 
 static char *Rtti_name(Rtti *rtti) {
