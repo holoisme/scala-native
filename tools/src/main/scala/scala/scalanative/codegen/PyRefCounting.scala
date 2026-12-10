@@ -560,7 +560,13 @@ private[codegen] object PyRefCounting {
               val sourceLive =
                 liveness.before.getOrElse(point, Set.empty)
 
-              actions ++= decRefs(sourceLive -- targetLive)
+              // Target block parameters receive their own references through the
+              // INCREFs above. Do not count their incoming arguments as source locals
+              // that remain live after the edge.
+              val targetLiveAfterEdge =
+                liveInTarget -- edge.to.params.iterator.map(_.id).toSet
+
+              actions ++= decRefs(sourceLive -- targetLiveAfterEdge)
 
               if (actions.nonEmpty) {
                 edgeActions(edgePoint) = actions.toSeq
@@ -656,7 +662,7 @@ private[codegen] object PyRefCounting {
                   after += Action.IncRef(
                     Val.Local(id, op.resty),
                     tokens(id),
-                    "Incrementing borrowed result from call"
+                    f"Incrementing borrowed result from operation ${op}"
                   )
 
                 case _ =>
