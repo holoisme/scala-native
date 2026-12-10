@@ -34,6 +34,7 @@ import scala.scalanative.runtime.Intrinsics.*
 import scalanative.annotation.alwaysinline
 import scalanative.unsafe.*
 import scalanative.unsigned.*
+import scala.scalanative.runtime.RefCountAware.scalanative_memmove
 
 sealed abstract class Array[T]
     extends java.io.Serializable
@@ -113,7 +114,7 @@ object Array {
     } else if (from.isInstanceOf[scala.scalanative.runtime.ObjectArray] && to.isInstanceOf[scala.scalanative.runtime.ObjectArray]) {
       val fromPtr = from.atRawUnsafe(fromPos)
       val toPtr   = to.atRawUnsafe(toPos)
-      scalanative_memmove(toPtr, fromPtr, castIntToRawSizeUnsigned(len))
+      RefCountAware.scalanative_memmove(toPtr, fromPtr, castIntToRawSizeUnsigned(len))
     } else {
       val fromPtr = from.atRawUnsafe(fromPos)
       val toPtr   = to.atRawUnsafe(toPos)
