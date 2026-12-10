@@ -109,6 +109,27 @@ private[codegen] object PyRefCounting {
     }
   }
 
+  private val RefCountOneAllocators: Set[String] = Set(
+    "scalanative_GC_alloc",
+    "scalanative_GC_alloc_array",
+    "scalanative_GC_alloc_large",
+    "scalanative_GC_alloc_small"
+  )
+
+  private def isRefCountOneAllocator(callee: Val): Boolean =
+    callee match {
+      case Val.Global(Global.Member(_, sig), _) if sig.isExtern =>
+        sig.unmangled match {
+          case Sig.Extern(name) =>
+            RefCountOneAllocators.contains(name)
+          case _ =>
+            false
+        }
+
+      case _ =>
+        false
+    }
+
   // private def isManaged(ty: Type): Boolean =
   //   ty match {
   //     case _: Type.RefKind if ty != Type.Null && ty != Type.Unit => true
@@ -315,18 +336,41 @@ private[codegen] object PyRefCounting {
         None
     }
 
-  private def classify(op: Op): DefinitionOwnership =
+  // private def classify(op: Op): DefinitionOwnership =
+  //   if (!isManaged(op.resty)) {
+  //     DefinitionOwnership.NotManaged
+  //   } else {
+  //     op match {
+  //       // All Scala function calls return owned references.
+  //       case _: Op.Call       => DefinitionOwnership.OwnedResult
+  //       case _: Op.Classalloc => DefinitionOwnership.OwnedResult
+  //       case _: Op.Arrayalloc => DefinitionOwnership.OwnedResult
+  //       case _: Op.Box        => DefinitionOwnership.OwnedResult
+
+  //       // Other reference-producing operations are borrowed.
+  //       case _ => DefinitionOwnership.BorrowedResult
+  //     }
+  //   }
+
+  private def classify(
+      op: Op,
+      refCountOnePointers: Set[Local]
+  ): DefinitionOwnership =
     if (!isManaged(op.resty)) {
       DefinitionOwnership.NotManaged
     } else {
       op match {
-        // All Scala function calls return owned references.
+        // A bitcast from a fresh allocation pointer adopts its initial
+        // reference. It must not acquire another reference.
+        case Op.Conv(Conv.Bitcast, _, Val.Local(source, Type.Ptr))
+            if refCountOnePointers.contains(source) =>
+          DefinitionOwnership.OwnedResult
+
         case _: Op.Call       => DefinitionOwnership.OwnedResult
         case _: Op.Classalloc => DefinitionOwnership.OwnedResult
         case _: Op.Arrayalloc => DefinitionOwnership.OwnedResult
         case _: Op.Box        => DefinitionOwnership.OwnedResult
 
-        // Other reference-producing operations are borrowed.
         case _ => DefinitionOwnership.BorrowedResult
       }
     }
@@ -367,12 +411,27 @@ private[codegen] object PyRefCounting {
       }
     }
 
+    val refCountOnePointers: Set[Local] =
+      graph.all.iterator
+        .flatMap(_.insts.iterator)
+        .collect {
+          case Inst.Let(
+                id,
+                op @ Op.Call(_, callee, _),
+                _
+              )
+              if op.resty == Type.Ptr &&
+                isRefCountOneAllocator(callee) =>
+            id
+        }
+        .toSet
+
     val definitions = mutable.Map.empty[Local, DefinitionOwnership]
 
     graph.all.foreach { block =>
       block.insts.foreach {
         case Inst.Let(id, op, _) =>
-          definitions(id) = classify(op)
+          definitions(id) = classify(op, refCountOnePointers)
 
         case _ =>
           ()
