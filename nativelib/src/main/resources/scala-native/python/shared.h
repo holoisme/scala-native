@@ -4,6 +4,8 @@
 #include <Python.h>
 #include "shared/MemoryMap.h"
 #include "shared/ScalaNativeGC.h"
+#include <stddef.h>
+#include <stdint.h>
 
 int32_t cached_bool_id;
 int32_t cached_byte_id;
@@ -130,6 +132,43 @@ __attribute__((used)) PyObject *scalanative_python_no_matching_overload(void) {
     PyErr_SetString(PyExc_TypeError,
                     "no overload matches the number of positional arguments");
     return NULL;
+}
+
+__attribute__((used)) void *scalanative_memmove(void *dest, const void *src,
+                                                size_t count) {
+    // printf("memmove dest=%p, src=%p, count=%zu\n", dest, src, count);
+    // fflush(stdout);
+    PyObject **dst = (PyObject **)dest;
+    PyObject *const *source = (PyObject *const *)src;
+
+    if (dest == src || count == 0) {
+        return dest;
+    }
+
+    if ((uintptr_t)dst < (uintptr_t)source ||
+        (uintptr_t)dst >= (uintptr_t)source + count * sizeof(PyObject *)) {
+        /* Copy forward. */
+        for (size_t i = 0; i < count; ++i) {
+            PyObject *value = source[i];
+            // printf("source[%zu] = %p\n", i, value);
+            // fflush(stdout);
+            Py_XINCREF(value);
+            Py_XDECREF(dst[i]);
+            dst[i] = value;
+        }
+    } else {
+        /* Copy backward when destination overlaps source. */
+        for (size_t i = count; i-- > 0;) {
+            PyObject *value = source[i];
+            // printf("backwards source[%zu] = %p\n", i, value);
+            // fflush(stdout);
+            Py_XINCREF(value);
+            Py_XDECREF(dst[i]);
+            dst[i] = value;
+        }
+    }
+
+    return dest;
 }
 
 #endif

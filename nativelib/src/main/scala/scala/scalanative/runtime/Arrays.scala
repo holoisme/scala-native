@@ -27,12 +27,13 @@
 package scala.scalanative
 package runtime
 
-import scalanative.unsafe._
-import scalanative.unsigned._
-import scalanative.annotation.alwaysinline
 import scala.scalanative.memory.SafeZone
-import scala.scalanative.runtime.Intrinsics._
 import scala.scalanative.meta.LinktimeInfo.isMultithreadingEnabled
+import scala.scalanative.runtime.Intrinsics.*
+
+import scalanative.annotation.alwaysinline
+import scalanative.unsafe.*
+import scalanative.unsigned.*
 
 sealed abstract class Array[T]
     extends java.io.Serializable
@@ -109,6 +110,10 @@ object Array {
       throwOutOfBounds(fromPos, from.length)
     } else if (toPos < 0 || toPos + len > to.length) {
       throwOutOfBounds(toPos, to.length)
+    } else if (from.isInstanceOf[scala.scalanative.runtime.ObjectArray] && to.isInstanceOf[scala.scalanative.runtime.ObjectArray]) {
+      val fromPtr = from.atRawUnsafe(fromPos)
+      val toPtr   = to.atRawUnsafe(toPos)
+      scalanative_memmove(toPtr, fromPtr, castIntToRawSizeUnsigned(len))
     } else {
       val fromPtr = from.atRawUnsafe(fromPos)
       val toPtr   = to.atRawUnsafe(toPos)

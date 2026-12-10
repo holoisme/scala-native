@@ -315,6 +315,10 @@ package object runtime {
     }
   }
 
+  @noinline
+  def scalanative_memmove(dest: RawPtr, src: RawPtr, count: RawSize): RawPtr =
+    extern
+
   @extern private[runtime] object StackOverflowGuards {
     @name("scalanative_StackOverflowGuards_size")
     def size: Int = extern
