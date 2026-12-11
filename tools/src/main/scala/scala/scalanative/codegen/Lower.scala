@@ -144,6 +144,47 @@ private[scalanative] object Lower {
           debug(buf, msg + f" <tok:${tok.id}>" + f" (${value.show})\n")
       }
 
+    private def optimizePyRefCountOps(insts: Seq[nir.Inst]): Seq[nir.Inst] = {
+      val result = mutable.ArrayBuffer.empty[nir.Inst]
+
+      def refCountOp(inst: nir.Inst): Option[(nir.Val, Boolean)] =
+        inst match {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(name, _), Seq(value, _)), _) if name == PyXIncRefName || name == PyXIncRefPrintName =>
+            Some((value, true))
+
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(name, _), Seq(value, _)), _) if name == PyXDecRefName || name == PyXDecRefPrintName =>
+            Some((value, false))
+
+          case _ =>
+            None
+        }
+
+      insts.foreach { inst =>
+        refCountOp(inst) match {
+          case Some((value, isInc)) =>
+            val cancelsPrevious =
+              result.lastOption.exists { previous =>
+                refCountOp(previous).exists {
+                  case (previousValue, previousIsInc) =>
+                    previousValue == value &&
+                      previousIsInc != isInc
+                }
+              }
+
+            if (cancelsPrevious) {
+              result.remove(result.size - 1)
+            } else {
+              result += inst
+            }
+
+          case None =>
+            result += inst
+        }
+      }
+
+      result.toSeq
+    }
+
     override def onDefns(defns: Seq[nir.Defn]): Seq[nir.Defn] = {
       val buf = mutable.UnrolledBuffer.empty[nir.Defn]
 
@@ -224,6 +265,11 @@ private[scalanative] object Lower {
 
     override def onInsts(insts: Seq[nir.Inst]): Seq[nir.Inst] = {
       val defn = currentDefn.get
+      val managedVarSlots =
+        insts.collect {
+          case nir.Inst.Let(slot, nir.Op.Var(ty), _) if PyRefCounting.isManaged(ty) =>
+            (slot, ty)
+        }
       val buf = new nir.InstructionBuilder()(fresh)
       val handlers = new nir.InstructionBuilder()(fresh)
 
@@ -419,6 +465,31 @@ private[scalanative] object Lower {
         }
       }
 
+      def releaseManagedVarSlots(
+          buf: nir.InstructionBuilder
+      )(implicit
+          pos: nir.SourcePosition,
+          scopeId: nir.ScopeId
+      ): Unit = {
+        managedVarSlots.foreach {
+          case (slot, ty) =>
+            val oldLocal = fresh()
+            buf.let(
+              oldLocal,
+              nir.Op.Load(
+                ty,
+                nir.Val.Local(slot, nir.Type.Ptr)
+              ),
+              nir.Next.None
+            )(pos, scopeId)
+            decref(
+              buf,
+              nir.Val.Local(oldLocal, ty),
+              "Releasing mutable local slot"
+            )(pos, scopeId)
+        }
+      }
+
       def redirectThrowUnwind(
           next: nir.Next,
           handler: nir.Local
@@ -495,6 +566,7 @@ private[scalanative] object Lower {
             // Its cleanup must therefore happen before initiating the throw.
             if (unwind == nir.Next.None) {
               emitOwnershipActions(buf, unwindActions)(inst.pos, lastScopeId)
+              releaseManagedVarSlots(buf)(inst.pos, lastScopeId)
             }
 
             val effectiveUnwind =
@@ -522,6 +594,7 @@ private[scalanative] object Lower {
             // With no local handler, the slow path is terminal.
             if (unwind == nir.Next.None) {
               emitOwnershipActions(buf, unwindActions)(inst.pos, lastScopeId)
+              releaseManagedVarSlots(buf)(inst.pos, lastScopeId)
             }
 
             ScopedVar.scoped(unwindHandler := handler) {
@@ -532,6 +605,7 @@ private[scalanative] object Lower {
             implicit val pos: nir.SourcePosition = inst.pos
 
             emitActions(currentOwnershipPlan.get.onReturn, point, inst)
+            releaseManagedVarSlots(buf)(inst.pos, lastScopeId)
 
             if (config.semanticsConfig.finalFields.isNone) ()
             else
@@ -659,7 +733,10 @@ private[scalanative] object Lower {
       buf ++= handlers
 
       val loweredInsts = buf.toSeq.map(onInst)
-      try eliminateDeadCode(loweredInsts)
+
+      val optimizedInsts = optimizePyRefCountOps(loweredInsts)
+
+      try eliminateDeadCode(optimizedInsts)
       catch {
         case scala.util.control.NonFatal(error) =>
           logger.synchronized {
@@ -668,7 +745,7 @@ private[scalanative] object Lower {
                   |Original defn:
                   |${currentDefn.get.show}
                   |Lowered instructions:
-                  |${loweredInsts.zipWithIndex.map { case (inst, idx) => s"${idx.toString().padTo(4, ' ')}| ${inst.show}" }.mkString("\n")}
+                  |${optimizedInsts.zipWithIndex.map { case (inst, idx) => s"${idx.toString().padTo(4, ' ')}| ${inst.show}" }.mkString("\n")}
                   |""".stripMargin
             )
           }
@@ -688,9 +765,9 @@ private[scalanative] object Lower {
 
     override def onVal(value: nir.Val): nir.Val = value match {
       case nir.Val.ClassOf(t) =>
-        println("on val Lowering ClassOf please")
-        println(currentDefn.get.name.show)
-        println(value, t)
+        // println("on val Lowering ClassOf please")
+        // println(currentDefn.get.name.show)
+        // println(value, t)
         util.unsupported("Lowering ClassOf needs nir.InstructionBuilder")
       case nir.Val.Global(ScopeRef(node), _) =>
         rtti(node).const
@@ -947,11 +1024,36 @@ private[scalanative] object Lower {
         case nir.Op.Varload(nir.Val.Local(slot, nir.Type.Var(ty))) =>
           genLoadOp(buf, n, nir.Op.Load(ty, nir.Val.Local(slot, nir.Type.Ptr)))
         case nir.Op.Varstore(nir.Val.Local(slot, nir.Type.Var(ty)), value) =>
-          genStoreOp(
-            buf,
-            n,
-            nir.Op.Store(ty, nir.Val.Local(slot, nir.Type.Ptr), genVal(buf, value))
-          )
+          val slotPtr = nir.Val.Local(slot, nir.Type.Ptr)
+
+          if (PyRefCounting.isManaged(ty)) {
+            storeManagedReference(
+              buf,
+              value,
+              loadOld = {
+                val oldLocal = fresh()
+                genLoadOp(
+                  buf,
+                  oldLocal,
+                  nir.Op.Load(ty, slotPtr)
+                )
+                nir.Val.Local(oldLocal, ty)
+              },
+              storeNew = {
+                genStoreOp(
+                  buf,
+                  n,
+                  nir.Op.Store(ty, slotPtr, genVal(buf, value))
+                )
+              }
+            )
+          } else {
+            genStoreOp(
+              buf,
+              n,
+              nir.Op.Store(ty, slotPtr, genVal(buf, value))
+            )
+          }
         case op: nir.Op.Arrayalloc =>
           genArrayallocOp(buf, n, op)
         case op: nir.Op.Arrayload =>
