@@ -2,7 +2,7 @@ package scala.scalanative
 package nscplugin
 
 import dotty.tools.FatalError
-import dotty.tools.backend.ScalaPrimitivesOps._
+import dotty.tools.backend.ScalaPrimitivesOps.*
 import dotty.tools.backend.jvm.DottyBackendInterface.symExtensions
 import dotty.tools.dotc.ast.desugar
 import dotty.tools.dotc.util.Property
@@ -17,18 +17,18 @@ import scala.scalanative.nscplugin.NirDefinitions.NonErasedType
 import scala.scalanative.util.ScopedVar.scoped
 import scala.scalanative.util.{StringUtils, unreachable, unsupported}
 
-import ast.tpd._
-import core.Constants._
-import core.Contexts._
-import core.Denotations._
-import core.Flags._
-import core.Names._
-import core.StdNames._
-import core.SymDenotations._
-import core.Symbols._
+import ast.tpd.*
+import core.*
+import core.Constants.*
+import core.Contexts.*
+import core.Denotations.*
+import core.Flags.*
+import core.Names.*
+import core.StdNames.*
+import core.SymDenotations.*
+import core.Symbols.*
 import core.TypeErasure.ErasedValueType
-import core.Types._
-import core._
+import core.Types.*
 import transform.{Erasure, ValueClasses}
 
 trait NirGenExpr(using Context) {
