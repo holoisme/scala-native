@@ -18,6 +18,8 @@ private[codegen] object Generate {
   private implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
   private implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
 
+  val pyGeneratedFunctions = mutable.ArrayBuffer[nir.Defn.Define]()
+
   import Impl._
   import PythonHelper._
 
@@ -41,6 +43,8 @@ private[codegen] object Generate {
 
   private val FIELD_FLAG_CONST = 1;
 
+  private val RTTI_FLAG_CONST = 1;
+
   // as defined in https://docs.python.org/3/c-api/structures.html#c.PyMethodDef
   private val PyMethodDefTy =
     nir.Type.StructValue(
@@ -63,7 +67,7 @@ private[codegen] object Generate {
     )
 
   private val PySlotsTy =
-    nir.Type.StructValue(Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Ptr, nir.Type.Ptr))
+    nir.Type.StructValue(Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Ptr, nir.Type.Ptr, nir.Type.Int))
 
   private def pyMethodDefsName(cls: linker.Class): nir.Global.Member =
     cls.name.member(nir.Sig.Generated("pyMethodDefs"))
@@ -512,6 +516,7 @@ private[codegen] object Generate {
             if (result.ty == Type.Ptr) result
             else emit(Op.Conv(Conv.Bitcast, Type.Ptr, result))
 
+          // cCall(PyXIncRefDecl, Seq(ptr))
           cCall(UnboxToPythonDecl, Seq(ptr))
 
         case nothing if Type.isNothing(nothing) =>
@@ -588,7 +593,11 @@ private[codegen] object Generate {
       insts += Inst.Label(failureLabel, Nil)
       insts += Inst.Ret(Val.Null)
 
-      Defn.Define(Attrs.None, callbackName, callbackTy, insts.toSeq)
+      val definition = Defn.Define(Attrs.None, callbackName, callbackTy, insts.toSeq)
+
+      pyGeneratedFunctions += definition
+
+      definition
     }
 
     private def pythonArity(method: linker.Method): Int = {
@@ -702,12 +711,15 @@ private[codegen] object Generate {
         nir.Val.ArrayValue(PyFieldTy, fieldEntries)
       )(cls.position)
 
+      val constantModule = cls.isConstantModule || cls.name.id.endsWith("$")
+
       val slotsValue = nir.Val.StructValue(
         Seq(
           nir.Val.Global(methodArrayName, nir.Type.Ptr),
           nir.Val.Null,
           nir.Val.Null,
-          nir.Val.Global(fieldsName, nir.Type.Ptr)
+          nir.Val.Global(fieldsName, nir.Type.Ptr),
+          nir.Val.Int(if (constantModule) RTTI_FLAG_CONST else 0)
         )
       )
       buf += nir.Defn.Var(nir.Attrs.None, pySlotsName(cls), PySlotsTy, slotsValue)(cls.position)
@@ -1024,6 +1036,8 @@ private[codegen] object Generate {
 
       val dispatcher =
         nir.Defn.Define(nir.Attrs.None, pythonCallbackName(cls, pythonName), callbackTy, insts.toSeq)
+
+      pyGeneratedFunctions += dispatcher
 
       callbacks.map(_._3) :+ dispatcher
     }

@@ -78,6 +78,17 @@ private[codegen] object PyRefCounting {
 
   def analyze(defns: Seq[Defn]): Plans = {
     val methods = defns.collect {
+      case defn: Defn.Define if Generate.pyGeneratedFunctions.contains(defn) =>
+        defn.name -> MethodPlan(
+          definitions = Map.empty,
+          tokens = Map.empty,
+          parameters = Set.empty,
+          before = Map.empty,
+          after = Map.empty,
+          onReturn = Map.empty,
+          onUnwind = Map.empty,
+          onEdge = Map.empty
+        )
       case defn: Defn.Define =>
         defn.name -> analyzeMethod(defn)
     }.toMap
@@ -694,26 +705,6 @@ private[codegen] object PyRefCounting {
               val before = mutable.ArrayBuffer.empty[Action]
               val after = mutable.ArrayBuffer.empty[Action]
 
-              // Arguments are borrowed by the callee. Protect each managed
-              // argument for the duration of the call.
-              val callTokens =
-                op match {
-                  case Op.Call(_, m, args) =>
-                    args.zipWithIndex.collect {
-                      case (arg, argIndex) if isManaged(arg) =>
-                        val token = freshToken()
-                        before += Action.IncRef(
-                          arg,
-                          token,
-                          s"Incrementing protected arg while calling ${m.show}"
-                        )
-                        (arg, token)
-                    }
-
-                  case _ =>
-                    Seq.empty
-                }
-
               // The result local acquires its own reference when the
               // operation returns a borrowed reference.
               definitions.get(id) match {
@@ -726,16 +717,6 @@ private[codegen] object PyRefCounting {
 
                 case _ =>
                   ()
-              }
-
-              // Normal return from a call releases its temporary argument refs.
-              callTokens.foreach {
-                case (arg, token) =>
-                  after += Action.DecRef(
-                    arg,
-                    token,
-                    "Decrementing releasing arg"
-                  )
               }
 
               val liveBefore =
@@ -765,15 +746,6 @@ private[codegen] object PyRefCounting {
                 val handlerLive = edgeLive(target, unwind, liveness.in)
 
                 val exceptional = mutable.ArrayBuffer.empty[Action]
-
-                callTokens.foreach {
-                  case (arg, token) =>
-                    exceptional += Action.DecRef(
-                      arg,
-                      token,
-                      "Decrementing unwind release argument"
-                    )
-                }
 
                 exceptional ++= decRefs(liveBefore -- handlerLive)
 
