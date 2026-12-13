@@ -89,10 +89,16 @@ PyObject *scalanative_unboxToPython_slowpath(Object *val) {
         return PyFloat_FromDouble(*(double *)&val->fields[0]);
     }
 
+    free(name);
+
     return (PyObject *)val;
 }
 
 __attribute__((used)) PyObject *scalanative_unboxToPython(Object *val) {
+    if (val == NULL) {
+        return Py_None;
+    }
+
     PyObject *fast_result = scalanative_unboxToPython_fastpath(val);
 
     if (fast_result != NULL)

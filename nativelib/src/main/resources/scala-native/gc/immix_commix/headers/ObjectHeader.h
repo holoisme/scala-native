@@ -56,6 +56,8 @@ static int32_t FIELD_TY_REF = 10;
 
 static int32_t FIELD_FLAG_CONST = 1;
 
+static int32_t RTTI_FLAG_CONST = 1;
+
 #ifdef USES_PYTHONABI
 typedef struct PyField {
     char *name;
@@ -69,6 +71,7 @@ typedef struct PySlots {
     PyCFunction meth_apply;
     PyCFunction meth_length;
     PyField *fields;
+    int32_t flags;
 } PySlots;
 #endif
 

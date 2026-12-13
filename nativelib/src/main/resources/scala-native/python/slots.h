@@ -352,10 +352,15 @@ PyType_Slot *scalanative_PyType_generateSlots(Rtti *rtti, const char *name) {
     PyType_Slot free_slot = {Py_tp_free, PyObject_GC_Del};
     entry = scalanative_PyType_addSlot(entry, free_slot);
 
+    // printf("Allocating type: %s\n", name);
+
     if (rtti->pySlots != NULL) {
+        // printf("  rtti->pySlots != NULL\n");
         if (rtti->pySlots->methods != NULL) {
+            // printf("  rtti->pySlots->methods != NULL\n");
             PyType_Slot method_slot = {Py_tp_methods, rtti->pySlots->methods};
             entry = scalanative_PyType_addSlot(entry, method_slot);
+            // printf("  %p", rtti->pySlots->methods);
 
             PyMethodDef *methods = rtti->pySlots->methods;
             while (methods != NULL) {

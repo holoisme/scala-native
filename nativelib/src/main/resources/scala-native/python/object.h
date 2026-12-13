@@ -16,10 +16,10 @@ static PyObject *java_lang_Object_toString(Object *self) {
     PyObject *obj = PyUnicode_DecodeUTF16(
         (const char *)chars, str->value->header.length * sizeof(uint16_t), NULL,
         NULL);
-    char *rtti_name = Rtti_name(self->rtti);
+    // char *rtti_name = Rtti_name(self->rtti);
     Py_DECREF(str);
-    printf("java_lang_Object_toString Decrementing %s\n", rtti_name);
-    free(rtti_name);
+    // printf("java_lang_Object_toString Decrementing %s\n", rtti_name);
+    // free(rtti_name);
     return obj;
 }
 
@@ -52,17 +52,17 @@ static int scalanative_tp_traverse(PyObject *self_obj, visitproc visit,
 
     Py_ssize_t refcnt = Py_REFCNT(self_obj);
 
-    char *name = Rtti_name(rtti);
+    // char *name = Rtti_name(rtti);
     // printf("tp_traverse %s<%zu> at %p : ", name, refcnt, self);
-    fflush(stdout);
+    // fflush(stdout);
 
     if (Object_IsArray(self)) {
         // printf("  %s is an array\n", name);
-        fflush(stdout);
+        // fflush(stdout);
         ArrayHeader *arr = (ArrayHeader *)self;
         PyObject **elements = (PyObject **)((char *)arr + sizeof(ArrayHeader));
         // printf("array length of %d\n", arr->length);
-        fflush(stdout);
+        // fflush(stdout);
         if (arr->stride != sizeof(void *)) {
             // printf("  array doesn't have any ref (stride = %d)\n",
             // arr->stride); fflush(stdout);
@@ -93,7 +93,7 @@ static int scalanative_tp_traverse(PyObject *self_obj, visitproc visit,
         // printf("  %s is an object with offsets\n", name);
         // printf("object with fields ");
         // print_my_fields(rtti);
-        fflush(stdout);
+        // fflush(stdout);
 
         for (size_t i = 0; offsets[i] != -1; i++) {
             PyObject **field = (PyObject **)((char *)self + offsets[i]);
@@ -126,8 +126,8 @@ static int scalanative_tp_clear(PyObject *self_obj) {
 
     Py_ssize_t refcnt = Py_REFCNT(self_obj);
 
-    char *name = Rtti_name(rtti);
-    printf("tp_clear %s<%zu> at %p ", name, refcnt, self);
+    // char *name = Rtti_name(rtti);
+    // printf("tp_clear %s<%zu> at %p ", name, refcnt, self);
 
     if (Object_IsArray(self)) {
         ArrayHeader *arr = (ArrayHeader *)self;
@@ -150,17 +150,17 @@ static int scalanative_tp_clear(PyObject *self_obj) {
 
     int32_t *offsets = rtti->refFieldOffsets;
     if (offsets != NULL) {
-        printf("  > %s is an object with offsets\n", name);
-        printf("object with fields ");
-        print_my_fields(rtti);
-        fflush(stdout);
+        // printf("  > %s is an object with offsets\n", name);
+        // printf("object with fields ");
+        // print_my_fields(rtti);
+        // fflush(stdout);
 
         for (size_t i = 0; offsets[i] != -1; i++) {
             PyObject **field = (PyObject **)((char *)self + offsets[i]);
             if (*field == NULL)
                 continue;
 
-            printf("   => clearing field %zu: %p\n", i, *field);
+            // printf("   => clearing field %zu: %p\n", i, *field);
             Py_CLEAR(*field);
         }
     }
@@ -180,10 +180,11 @@ static void scalanative_tp_dealloc(PyObject *self_obj) {
         return;
     }
 
-    char *name = Rtti_name(rtti);
-    printf("dealloc %s... (%p) [%zu/%zu]\n", name, self, FREED_OBJECTS + 1,
-           ALLOCATED_NON_CONST_OBJECTS);
-    free(name);
+    // char *name = Rtti_name(rtti);
+    // printf("dealloc %s... (%p) [%zu/%zu]\n", name, self, FREED_OBJECTS + 1,
+    //        ALLOCATED_NON_CONST_OBJECTS);
+    // fflush(stdout);
+    // free(name);
     FREED_OBJECTS += 1;
 
     // 1. Remove from cyclic GC tracking BEFORE mutating or clearing fields
@@ -196,7 +197,7 @@ static void scalanative_tp_dealloc(PyObject *self_obj) {
     // 3. Free the underlying GC-allocated memory (calls PyObject_GC_Del)
     tp->tp_free(self_obj);
 
-    ptrlist_delete(&SN_OBJECTS, self);
+    // ptrlist_delete(&SN_OBJECTS, self);
 }
 
 static PyType_Slot java_lang_Object[] = {{Py_tp_str, java_lang_Object_toString},

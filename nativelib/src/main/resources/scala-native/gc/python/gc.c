@@ -1,5 +1,4 @@
 
-#include <string.h>
 #if defined(SCALANATIVE_GC_PYTHON)
 
 // sscanf and getEnv is deprecated in WinCRT, disable warnings
@@ -29,37 +28,182 @@
 #endif
 #endif
 
+void scalanative_addAllFields(PtrList *list, Object *self, int level) {
+    // printf("Self: %p\n", self);
+    if (list == NULL || self == NULL)
+        return;
+
+    Rtti *rtti = self->rtti;
+
+    if (Object_IsArray(self)) {
+        ArrayHeader *arr = (ArrayHeader *)self;
+        Object **elements = (Object **)((char *)arr + sizeof(ArrayHeader));
+        if (arr->stride != sizeof(void *)) {
+            return;
+        }
+
+        for (int32_t i = 0; i < arr->length; i++) {
+            if (elements[i] == NULL)
+                continue;
+            if (ptrlist_find(list, elements[i]) != -1)
+                continue;
+            ptrlist_add(list, elements[i]);
+
+            for (int l = 0; l < level; l++) {
+                printf("\t");
+            }
+            Py_ssize_t refcnt = Py_REFCNT(elements[i]);
+            char *name = Rtti_name(elements[i]->rtti);
+            printf("%s [%zu]\n", name, refcnt);
+            free(name);
+
+            scalanative_addAllFields(list, elements[i], level + 1);
+        }
+
+        return;
+    }
+
+    int32_t *offsets = rtti->refFieldOffsets;
+    if (offsets != NULL) {
+        for (size_t i = 0; offsets[i] != -1; i++) {
+            Object **field = (Object **)((char *)self + offsets[i]);
+            if (*field == NULL)
+                continue;
+            if (ptrlist_find(list, *field) != -1)
+                continue;
+            ptrlist_add(list, *field);
+
+            Object *element = *field;
+            for (int l = 0; l < level; l++) {
+                printf("\t");
+            }
+            Py_ssize_t refcnt = Py_REFCNT(element);
+            char *name = Rtti_name(element->rtti);
+            printf("%s [%zu]\n", name, refcnt);
+            free(name);
+
+            scalanative_addAllFields(list, *field, level + 1);
+        }
+    }
+}
+
+PtrList scalanative_collectAllConstFields() {
+    PtrList list = {.items = NULL, .capacity = 0, .count = 0};
+    ptrlist_init(&list, 16);
+
+    if (SN_CONST_OBJECTS.items != NULL) {
+        for (ssize_t i = 0; i < SN_CONST_OBJECTS.count; i++) {
+            Object *element = ptrlist_get(&SN_CONST_OBJECTS, i);
+            Py_ssize_t refcnt = Py_REFCNT(element);
+            char *name = Rtti_name(element->rtti);
+            printf("%s [%zu]\n", name, refcnt);
+            free(name);
+            scalanative_addAllFields(&list, element, 1);
+        }
+    }
+
+    return list;
+}
+
+void scalanative_printObjectList(PtrList *list, PtrList *exclude) {
+    if (list == NULL || list->items == NULL)
+        return;
+
+    for (ssize_t i = 0; i < list->count; i++) {
+        Object *element = ptrlist_get(list, i);
+        if (element == NULL) {
+            continue;
+        }
+
+        Py_ssize_t refcnt = Py_REFCNT(element);
+        char *name = Rtti_name(element->rtti);
+
+        if (exclude != NULL && ptrlist_find(exclude, element) != -1) {
+            // printf("    CONST FIELD %s [%zu] at %p\n", name, refcnt,
+            // element);
+            continue;
+        }
+
+        if (Object_IsArray(element)) {
+            ArrayHeader *arr = (ArrayHeader *)element;
+            printf("    array %s [%zu] at %p (len = %d)", name, refcnt, element,
+                   arr->length);
+
+            if (!strcmp(name, "scala.scalanative.runtime.CharArray")) {
+                char *content = charArrayToCString((CharArray *)arr);
+                printf("\t\"%s\"", content);
+                free(content);
+            }
+
+            printf("\n");
+        } else {
+            printf("    %s [%zu] at %p\n", name, refcnt, element);
+        }
+        free(name);
+        fflush(stdout);
+    }
+}
+
 __attribute__((used)) void _scalanative_printMetrics() {
     printf("Metrics:\n");
     printf("  Allocated objects: %zu\n", ALLOCATED_OBJECTS);
     printf("  Allocated non-const objects: %zu\n", ALLOCATED_NON_CONST_OBJECTS);
     printf("  Freed objects: %zu\n", FREED_OBJECTS);
 
+    PtrList const_fields = scalanative_collectAllConstFields();
+
     if (SN_OBJECTS.items != NULL) {
-        printf("  Leftovers (%zu):\n", SN_OBJECTS.count);
+        size_t count = SN_OBJECTS.count;
         for (ssize_t i = 0; i < SN_OBJECTS.count; i++) {
             Object *element = ptrlist_get(&SN_OBJECTS, i);
-            Py_ssize_t refcnt = Py_REFCNT(element);
-            char *name = Rtti_name(element->rtti);
-            if (Object_IsArray(element)) {
-                ArrayHeader *arr = (ArrayHeader *)element;
-                printf("    array %s [%zu] at %p (len = %d)", name, refcnt,
-                       element, arr->length);
 
-                if (!strcmp(name, "scala.scalanative.runtime.CharArray")) {
-                    char *content = charArrayToCString((CharArray *)arr);
-                    printf("\t\"%s\"", content);
-                    free(content);
-                }
-
-                printf("\n");
-            } else {
-                printf("    %s [%zu] at %p\n", name, refcnt, element);
+            if (ptrlist_find(&const_fields, element) != -1) {
+                count--;
+                continue;
             }
-            free(name);
-            fflush(stdout);
         }
+
+        printf("  Leftovers (%zu) [%zu const fields]:\n", count,
+               const_fields.count);
+        scalanative_printObjectList(&SN_OBJECTS, &const_fields);
+
+        printf("  Const fields (%zu):\n", const_fields.count);
+        scalanative_printObjectList(&const_fields, NULL);
+
+        //         for (ssize_t i = 0; i < SN_OBJECTS.count; i++) {
+        //             Object *element = ptrlist_get(&SN_OBJECTS, i);
+        //             Py_ssize_t refcnt = Py_REFCNT(element);
+        //             char *name = Rtti_name(element->rtti);
+        //
+        //             if(ptrlist_find(&const_fields, element) != -1) {
+        //                 // printf("    CONST FIELD %s [%zu] at %p\n", name,
+        //                 refcnt, element); continue;
+        //             }
+        //
+        //             if (Object_IsArray(element)) {
+        //                 ArrayHeader *arr = (ArrayHeader *)element;
+        //                 printf("    array %s [%zu] at %p (len = %d)", name,
+        //                 refcnt,
+        //                        element, arr->length);
+        //
+        //                 if (!strcmp(name,
+        //                 "scala.scalanative.runtime.CharArray")) {
+        //                     char *content = charArrayToCString((CharArray
+        //                     *)arr); printf("\t\"%s\"", content);
+        //                     free(content);
+        //                 }
+        //
+        //                 printf("\n");
+        //             } else {
+        //                 printf("    %s [%zu] at %p\n", name, refcnt,
+        //                 element);
+        //             }
+        //             free(name);
+        //             fflush(stdout);
+        //         }
     }
+
+    ptrlist_free(&const_fields);
 }
 
 int scalanative_bubbleExceptionToPython(Object *obj) {
@@ -90,10 +234,10 @@ PyTypeObject *scalanative_PyType_allocFromRtti(Rtti *rtti, bool enable_gc) {
     }
 
     char *name = Rtti_name(rtti);
-    printf("Allocating type \"%s\" (instance size = %d, gc = %d): ", name,
-           rtti->size, enable_gc);
-    print_my_fields(rtti);
-    fflush(stderr);
+    // printf("Allocating type \"%s\" (instance size = %d, gc = %d): ", name,
+    //        rtti->size, enable_gc);
+    // print_my_fields(rtti);
+    // fflush(stderr);
 
     if (name == NULL) {
         printf("name == NULL\n");
@@ -110,7 +254,6 @@ PyTypeObject *scalanative_PyType_allocFromRtti(Rtti *rtti, bool enable_gc) {
         Py_TPFLAGS_DISALLOW_INSTANTIATION | // we'll write constructors of our
                                             // own
         Py_TPFLAGS_IMMUTABLETYPE;
-    // 0;
 
     if (enable_gc) {
         flags |= Py_TPFLAGS_HAVE_GC;
@@ -173,14 +316,14 @@ PyTypeObject *scalanative_PyType_fromRtti(Rtti *info, bool enable_gc) {
 }
 
 int scalanative_is_constant_Rtti(Rtti *info) {
-    char *name = Rtti_name(info);
-    size_t len = strlen(name);
-    int result = len > 0 && name[len - 1] == '$';
-    free(name);
-    return result;
+    // char *name = Rtti_name(info);
+    // size_t len = strlen(name);
+    // int result = len > 0 && name[len - 1] == '$';
+    // free(name);
+    // return result;
+    return (info->pySlots->flags & RTTI_FLAG_CONST) != 0;
 }
 
-// TODO GC
 void *scalanative_GC_alloc(Rtti *info, size_t _size) {
     // size = (size + 7) & ~((size_t)7); // alignment
 
@@ -209,29 +352,39 @@ void *scalanative_GC_alloc(Rtti *info, size_t _size) {
         fflush(stdout);
     }
 
-    char *name = Rtti_name(info);
+    // char *name = Rtti_name(info);
     // printf("[OBJ] Allocating %s with size=%zu\n", name, _size);
     Object *alloc = PyObject_GC_New(Object, py_type);
     // printf("  -> Object %s allocated at %p (size=%zu)\n", name, alloc,
     // py_type->tp_basicsize);
-    free(name);
+    // free(name);
 
     if (alloc == NULL) {
         return NULL;
     }
 
     // Py_SET_REFCNT(alloc, 0);
+    // printf("%s\n", name);
 
     if (scalanative_is_constant_Rtti(info)) {
-        Py_INCREF(alloc);
+        // Py_INCREF(alloc);
+        Py_SET_REFCNT(alloc, PY_SSIZE_T_MAX);
+        // printf("  => constant module!");
+
+        //         if (SN_CONST_OBJECTS.items == NULL) {
+        //             ptrlist_init(&SN_CONST_OBJECTS, 16);
+        //         }
+        //
+        //         ptrlist_add(&SN_CONST_OBJECTS, alloc);
     } else {
         ALLOCATED_NON_CONST_OBJECTS += 1;
+        // printf("  => normal object");
 
-        if (SN_OBJECTS.items == NULL) {
-            ptrlist_init(&SN_OBJECTS, 16);
-        }
-
-        ptrlist_add(&SN_OBJECTS, alloc);
+        //         if (SN_OBJECTS.items == NULL) {
+        //             ptrlist_init(&SN_OBJECTS, 16);
+        //         }
+        //
+        //         ptrlist_add(&SN_OBJECTS, alloc);
     }
 
     memset((char *)alloc + sizeof(PyVarObject), 0,
@@ -271,7 +424,7 @@ void *scalanative_GC_alloc_large(Rtti *info, size_t size) {
 void *scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
     // size = (size + 7) & ~((size_t)7); // alignment
 
-    char *name = Rtti_name(info);
+    // char *name = Rtti_name(info);
     // printf("[ARR] Allocating %s with size=%zu, len=%zu, stride=%zu\n", name,
     // size, length, stride); printf("[ARR] Allocating %s with len=%zu,
     // stride=%zu\n", name, length, stride);
@@ -300,7 +453,7 @@ void *scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
 
     // printf("  -> Array %s allocated at %p (size=%zu, nitems=%zu for len
     // %zu)\n", name, alloc, size, nitems, length);
-    free(name);
+    // free(name);
     if (alloc == NULL) {
         return NULL;
     }
@@ -321,11 +474,11 @@ void *scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
     alloc->length = length;
     alloc->stride = stride;
 
-    if (SN_OBJECTS.items == NULL) {
-        ptrlist_init(&SN_OBJECTS, 16);
-    }
-
-    ptrlist_add(&SN_OBJECTS, alloc);
+    //     if (SN_OBJECTS.items == NULL) {
+    //         ptrlist_init(&SN_OBJECTS, 16);
+    //     }
+    //
+    //     ptrlist_add(&SN_OBJECTS, alloc);
 
     PyObject_GC_Track((PyObject *)alloc);
 
@@ -400,7 +553,8 @@ int scalanative_InitPySetType(Object *object) {
 
     // For debugging
     // char* name = Rtti_name(rtti);
-    // printf("[InitPySetType] %s at %p\n", name, object);
+    // const char* str = PyUnicode_AsUTF8(java_lang_Object_toString(object));
+    // printf("[InitPySetType] %s at %p: toString=\"%s\"\n", name, object, str);
     // fflush(stdout);
     // free(name);
 
@@ -419,22 +573,20 @@ int PyUnicode_Check_fn(PyObject *object) { return PyUnicode_Check(object); }
 
 int scalanative_checkObjectType(PyObject *object, PyObject *cls);
 
-__attribute__((used, noinline)) void Py_XIncRef(Object *object) {
+__attribute__((used)) void Py_XIncRef(Object *object) { Py_XINCREF(object); }
+__attribute__((used)) void Py_XDecRef(Object *object) { Py_XDECREF(object); }
+
+__attribute__((used)) void scalanative_Py_XIncRef(Object *object) {
     Py_XINCREF(object);
 }
-__attribute__((used, noinline)) void Py_XDecRef(Object *object) {
+__attribute__((used)) void scalanative_Py_XDecRef(Object *object) {
     Py_XDECREF(object);
 }
 
-__attribute__((used, noinline)) void scalanative_Py_XIncRef(Object *object) {
-    Py_XINCREF(object);
-}
-__attribute__((used, noinline)) void scalanative_Py_XDecRef(Object *object) {
-    Py_XDECREF(object);
-}
-
-__attribute__((used, noinline)) void
-scalanative_Py_XIncRefPrint(Object *object, StringObject *msg) {
+__attribute__((used)) void scalanative_Py_XIncRefPrint(Object *object,
+                                                       StringObject *msg) {
+    // printf("INCREF Will print %p\n", msg);
+    // fflush(stdout);
     char *m = asciiStringToCString(msg);
     printf("[%p] %s\n", object, m);
     fflush(stdout);
@@ -443,9 +595,11 @@ scalanative_Py_XIncRefPrint(Object *object, StringObject *msg) {
     Py_XINCREF(object);
 }
 
-__attribute__((used, noinline)) void
-scalanative_Py_XDecRefPrint(Object *object, StringObject *msg) {
-    // printf("%s", msg)
+__attribute__((used)) void scalanative_Py_XDecRefPrint(Object *object,
+                                                       StringObject *msg) {
+    // printf("DECREF Will print %p\n", msg);
+    // fflush(stdout);
+
     char *m = asciiStringToCString(msg);
     printf("[%p] %s\n", object, m);
     fflush(stdout);
@@ -461,10 +615,10 @@ void Py_CondDecRef(Object *result, Object *a) {
 }
 
 void scalanative_DebugPrint(StringObject *msg) {
-    char *m = asciiStringToCString(msg);
-    printf("%s", m);
-    fflush(stdout);
-    free(m);
+    // char *m = asciiStringToCString(msg);
+    // printf("%s", m);
+    // fflush(stdout);
+    // free(m);
 }
 
 void scalanative_DebugPrintPointer(void *ptr) {
