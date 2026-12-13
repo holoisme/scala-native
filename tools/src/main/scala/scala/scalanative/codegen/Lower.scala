@@ -5,8 +5,10 @@ package codegen
 import scala.collection.mutable
 
 import scala.scalanative.codegen.Generate.PythonHelper
-import scala.scalanative.nir.Type.Ptr as rttiObj
-import scala.scalanative.nir.{InstructionBuilder, SourcePosition}
+import scala.scalanative.codegen.PyRefCounting.Token
+import scala.scalanative.nir.Inst.{If, Jump, Label, Let, LinktimeIf, Ret, Switch, Throw, Unreachable}
+import scala.scalanative.nir.Type.{Ptr as rttiObj, RefKind}
+import scala.scalanative.nir.{InstructionBuilder, ScopeId, SourcePosition, Val}
 import scalanative.interflow.UseDef.eliminateDeadCode
 import scalanative.linker.*
 import scalanative.nir.ControlFlow.{Block, Graph}
@@ -135,16 +137,40 @@ private[scalanative] object Lower {
     ): Unit =
       actions.foreach {
         case PyRefCounting.Action.IncRef(value, tok, msg) =>
-          incref(buf, value, msg + f" <tok:${tok.id}>")
+          incref(buf, value, tok.id, msg + f" <tok:${tok.id}>")
 
         case PyRefCounting.Action.DecRef(value, tok, msg) =>
-          decref(buf, value, msg + f" <tok:${tok.id}>")
+          decref(buf, value, tok.id, msg + f" <tok:${tok.id}>")
 
         case PyRefCounting.Action.Transfer(value, tok, msg) =>
           debug(buf, msg + f" <tok:${tok.id}>" + f" (${value.show})\n")
       }
 
-    private def optimizePyRefCountOps(insts: Seq[nir.Inst]): Seq[nir.Inst] = {
+    sealed trait RefCountOp
+
+    object RefCountOp {
+      final case object IncRef extends RefCountOp
+      final case object DecRef extends RefCountOp
+    }
+
+    private final case class RefEvent(
+        kind: RefCountOp,
+        token: Long
+    )
+
+    private final case class State(
+        block: Int,
+        instructionIndex: Int
+    )
+
+    sealed trait WalkResult
+
+    object WalkResult {
+      final case object Failed extends WalkResult
+      final case class Matched(decrefs: Set[Int]) extends WalkResult
+    }
+
+    private def removeRedundantRefCountOps(insts: Seq[nir.Inst]): Seq[nir.Inst] = {
       val result = mutable.ArrayBuffer.empty[nir.Inst]
 
       def refCountOp(inst: nir.Inst): Option[(nir.Val, Boolean)] =
@@ -183,6 +209,263 @@ private[scalanative] object Lower {
       }
 
       result.toSeq
+    }
+
+    private def removeUselessOwnershipRefCountOps(insts: Seq[nir.Inst]): Seq[nir.Inst] = {
+      val graph = Graph(insts)
+
+      type Position = (nir.Local, Int)
+
+      def refCountOp(inst: nir.Inst): Option[(nir.Val, Boolean, Int)] = {
+        inst match {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(name, _), Seq(value, nir.Val.Int(tok), _*)), _)
+              if name == PyXIncRefName || name == PyXIncRefPrintName => {
+            Some((value, true, tok))
+          }
+
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(name, _), Seq(value, nir.Val.Int(tok), _*)), _)
+              if name == PyXDecRefName || name == PyXDecRefPrintName => {
+            Some((value, false, tok))
+          }
+
+          case _ =>
+            None
+        }
+      }
+
+      def removeRefCountToken(inst: nir.Inst): nir.Inst = {
+        inst match {
+          case inst @ nir.Inst.Let(
+                id,
+                nir.Op.Call(ty, nir.Val.Global(name, sig), Seq(value, nir.Val.Int(tok), rest*)),
+                unwind
+              )
+              if name == PyXIncRefName ||
+                name == PyXIncRefPrintName ||
+                name == PyXDecRefName ||
+                name == PyXDecRefPrintName =>
+            nir.Inst.Let(
+              id,
+              nir.Op.Call(ty, nir.Val.Global(name, sig), Seq(value) ++ rest),
+              unwind
+            )(inst.pos, inst.scopeId)
+
+          case _ =>
+            inst
+        }
+      }
+
+      def isCall(inst: nir.Inst): Boolean = {
+        inst match {
+          case nir.Inst.Let(_, _: nir.Op.Call, _) => true
+          case _                                  => false
+        }
+      }
+
+      val originalPositions = mutable.Map.empty[Position, Int]
+
+      var currentLabel: Option[nir.Local] = None
+      var blockIndex = 0
+
+      insts.zipWithIndex.foreach {
+        case (inst, globalIndex) =>
+          inst match {
+            case nir.Inst.Label(id, _) =>
+              currentLabel = Some(id)
+              blockIndex = 0
+
+            case _ =>
+              originalPositions((currentLabel.get, blockIndex)) = globalIndex
+              blockIndex += 1
+          }
+      }
+
+      val blockIds = graph.all.map(_.id).toSet
+      val entryId = graph.entry.id
+
+      val dominators = mutable.Map.empty[nir.Local, Set[nir.Local]]
+
+      graph.all.foreach { block =>
+        dominators(block.id) =
+          if (block.id == entryId) Set(entryId)
+          else blockIds
+      }
+
+      var changed = true
+
+      while (changed) {
+        changed = false
+
+        graph.all.foreach { block =>
+          if (block.id != entryId) {
+            val predecessors = block.pred.map(_.id).filter(blockIds.contains)
+
+            val newDominators =
+              if (predecessors.isEmpty) {
+                Set(block.id)
+              } else {
+                predecessors
+                  .map(id => dominators(id))
+                  .reduce(_ intersect _) + block.id
+              }
+
+            if (newDominators != dominators(block.id)) {
+              dominators(block.id) = newDominators
+              changed = true
+            }
+          }
+        }
+      }
+
+      def findMatchingDecRefs(startBlock: nir.Local, startIndex: Int, token: Int): Option[Set[Position]] = {
+        val memo = mutable.Map.empty[Position, Option[Set[Position]]]
+        val visiting = mutable.Set.empty[Position]
+
+        def visit(block: Block, blockId: nir.Local, index: Int): Option[Set[Position]] = {
+          val state = (blockId, index)
+
+          memo.get(state) match {
+            case Some(result) =>
+              result
+
+            case None if visiting.contains(state) =>
+              // A cycle could execute the DECREF repeatedly.
+              None
+
+            case None =>
+              visiting += state
+
+              var i = index
+              var result: Option[Set[Position]] = None
+              var finished = false
+
+              while (i < block.insts.length && !finished) {
+                val inst = block.insts(i)
+
+                refCountOp(inst) match {
+                  case Some((_, isInc, eventToken)) if eventToken == token =>
+                    result =
+                      if (isInc) None
+                      else Some(Set((blockId, i)))
+
+                    finished = true
+
+                  case _ if isCall(inst) =>
+                    // Any other call is a barrier.
+                    result = None
+                    finished = true
+
+                  case _ =>
+                    inst match {
+                      case _: nir.Inst.Unreachable =>
+                        result = Some(Set.empty)
+                        finished = true
+
+                      case _: nir.Inst.Ret =>
+                        result = None
+                        finished = true
+
+                      case _: nir.Inst.Cf =>
+                        val successors =
+                          block.outEdges
+                            .map(edge => {
+                              val block = graph.find(edge.to.id)
+                              (block, edge.to.id)
+                            })
+                            .filter(blockAndId => {
+                              blockAndId._1.insts.last match {
+                                case Unreachable(pos) => false
+                                case _                => true
+                              }
+                            })
+                            .distinct
+
+                        if (successors.isEmpty) {
+                          result = None
+                        } else {
+                          val branchResults =
+                            successors.map(blockAndId => {
+                              // val block = graph.find(id)
+                              visit(blockAndId._1, blockAndId._2, 0)
+                            })
+
+                          if (branchResults.forall(_.isDefined)) {
+                            result = Some(branchResults.flatten.flatten.toSet)
+                          } else {
+                            result = None
+                          }
+                        }
+
+                        finished = true
+
+                      case _ =>
+                        i += 1
+                    }
+                }
+              }
+
+              if (!finished) {
+                result = None
+              }
+
+              visiting -= state
+              memo(state) = result
+              result
+          }
+        }
+
+        visit(graph.find(startBlock), startBlock, startIndex)
+      }
+
+      val removed = mutable.Set.empty[Int]
+
+      graph.all.foreach { block =>
+        block.insts.zipWithIndex.foreach {
+          case (inst, index) =>
+            refCountOp(inst) match {
+              case Some((_, true, token)) =>
+                val matches =
+                  findMatchingDecRefs(block.id, index + 1, token)
+
+                matches.foreach { decrefs =>
+                  if (decrefs.nonEmpty) {
+                    val dominated = decrefs.forall {
+                      case (decBlock, decIndex) =>
+                        if (decBlock == block.id) {
+                          decIndex > index
+                        } else {
+                          dominators(decBlock).contains(block.id)
+                        }
+                    }
+
+                    if (dominated) {
+                      removed += originalPositions((block.id, index))
+                      decrefs.foreach { position =>
+                        removed += originalPositions(position)
+                      }
+                    }
+                  }
+                }
+
+              case _ =>
+                ()
+            }
+        }
+      }
+
+      if (removed.size > 0) {
+        println(f"Removed instructions (${removed.size}) for ${currentDefn.name.show}:")
+        // for(remIndex <- removed) {
+        //   val rem = insts(remIndex)
+        //   println(f"  ${rem}")
+        // }
+      }
+
+      insts.zipWithIndex
+        .collect {
+          case (inst, index) if !removed.contains(index) => inst
+        }
+        .map(removeRefCountToken)
     }
 
     override def onDefns(defns: Seq[nir.Defn]): Seq[nir.Defn] = {
@@ -303,6 +586,13 @@ private[scalanative] object Lower {
       insts.foreach {
         case inst @ nir.Inst.Let(n, nir.Op.Var(ty), unwind) =>
           buf.let(n, nir.Op.Stackalloc(ty, one), unwind)(inst.pos, inst.scopeId)
+          if (PyRefCounting.isManaged(ty)) {
+            buf.let(
+              fresh(),
+              nir.Op.Store(ty, nir.Val.Local(n, nir.Type.Ptr), nir.Val.Null),
+              nir.Next.None
+            )(inst.pos, inst.scopeId)
+          }
         case _ => ()
       }
 
@@ -482,7 +772,7 @@ private[scalanative] object Lower {
               ),
               nir.Next.None
             )(pos, scopeId)
-            decref(
+            decrefRaw(
               buf,
               nir.Val.Local(oldLocal, ty),
               "Releasing mutable local slot"
@@ -734,7 +1024,10 @@ private[scalanative] object Lower {
 
       val loweredInsts = buf.toSeq.map(onInst)
 
-      val optimizedInsts = optimizePyRefCountOps(loweredInsts)
+      val opt1 = removeUselessOwnershipRefCountOps(loweredInsts)
+      val optimizedInsts = removeRedundantRefCountOps(opt1)
+
+      // val optimizedInsts = loweredInsts
 
       try eliminateDeadCode(optimizedInsts)
       catch {
@@ -765,9 +1058,6 @@ private[scalanative] object Lower {
 
     override def onVal(value: nir.Val): nir.Val = value match {
       case nir.Val.ClassOf(t) =>
-        // println("on val Lowering ClassOf please")
-        // println(currentDefn.get.name.show)
-        // println(value, t)
         util.unsupported("Lowering ClassOf needs nir.InstructionBuilder")
       case nir.Val.Global(ScopeRef(node), _) =>
         rtti(node).const
@@ -1387,21 +1677,38 @@ private[scalanative] object Lower {
         srcPosition: nir.SourcePosition,
         scopeId: nir.ScopeId
     ): Unit = {
-      buf.call(DebugPrintSig, DebugPrint, Seq(genVal(buf, nir.Val.String(msg))), nir.Next.None)
+      // buf.call(DebugPrintSig, DebugPrint, Seq(genVal(buf, nir.Val.String(msg))), nir.Next.None)
     }
 
     private def incref(
         buf: nir.InstructionBuilder,
         value: nir.Val,
+        token: Int,
         msg: String
     )(implicit
         srcPosition: nir.SourcePosition,
         scopeId: nir.ScopeId
     ): Unit = {
-      buf.call(PyXIncRefPrintSig, PyXIncRefPrint, Seq(genVal(buf, value), genVal(buf, nir.Val.String(msg + f" (${value.show})"))), nir.Next.None)
+      // buf.call(PyXIncRefPrintSig, PyXIncRefPrint, Seq(genVal(buf, value), genVal(buf, nir.Val.String(msg + f" (${value.show})"))), nir.Next.None)
+      // buf.call(PyXIncRefPrintSig, PyXIncRefPrint, Seq(genVal(buf, value), nir.Val.Int(token), genVal(buf, nir.Val.String(msg + f" (${value.show})"))), nir.Next.None)
+      buf.call(PyXIncRefSig, PyXIncRef, Seq(genVal(buf, value), nir.Val.Int(token)), nir.Next.None)
     }
 
     private def decref(
+        buf: nir.InstructionBuilder,
+        value: nir.Val,
+        token: Int,
+        msg: String
+    )(implicit
+        srcPosition: nir.SourcePosition,
+        scopeId: nir.ScopeId
+    ): Unit = {
+      // buf.call(PyXDecRefPrintSig, PyXDecRefPrint, Seq(genVal(buf, value), genVal(buf, nir.Val.String(msg + f" (${value.show})"))), nir.Next.None)
+      // buf.call(PyXDecRefPrintSig, PyXDecRefPrint, Seq(genVal(buf, value), nir.Val.Int(token), genVal(buf, nir.Val.String(msg + f" (${value.show})"))), nir.Next.None)
+      buf.call(PyXDecRefSig, PyXDecRef, Seq(genVal(buf, value), nir.Val.Int(token)), nir.Next.None)
+    }
+
+    private def increfRaw(
         buf: nir.InstructionBuilder,
         value: nir.Val,
         msg: String
@@ -1409,7 +1716,20 @@ private[scalanative] object Lower {
         srcPosition: nir.SourcePosition,
         scopeId: nir.ScopeId
     ): Unit = {
-      buf.call(PyXDecRefPrintSig, PyXDecRefPrint, Seq(genVal(buf, value), genVal(buf, nir.Val.String(msg + f" (${value.show})"))), nir.Next.None)
+      // buf.call(PyXIncRefPrintSig, PyXIncRefPrint, Seq(genVal(buf, value), genVal(buf, nir.Val.String(msg + f" (${value.show})"))), nir.Next.None)
+      buf.call(PyXIncRefSig, PyXIncRef, Seq(genVal(buf, value)), nir.Next.None)
+    }
+
+    private def decrefRaw(
+        buf: nir.InstructionBuilder,
+        value: nir.Val,
+        msg: String
+    )(implicit
+        srcPosition: nir.SourcePosition,
+        scopeId: nir.ScopeId
+    ): Unit = {
+      // buf.call(PyXDecRefPrintSig, PyXDecRefPrint, Seq(genVal(buf, value), genVal(buf, nir.Val.String(msg + f" (${value.show})"))), nir.Next.None)
+      buf.call(PyXDecRefSig, PyXDecRef, Seq(genVal(buf, value)), nir.Next.None)
     }
 
     def storeManagedReference(
@@ -1422,7 +1742,7 @@ private[scalanative] object Lower {
         scopeId: nir.ScopeId
     ): Unit = {
       // Keep the incoming value alive independently of its source local.
-      incref(buf, value, (f"Incrementing stored reference"))
+      increfRaw(buf, value, "Incrementing stored reference")
 
       // Read the reference currently owned by the slot.
       val oldValue = loadOld
@@ -1431,7 +1751,7 @@ private[scalanative] object Lower {
       storeNew
 
       // Release the slot's previous ownership.
-      decref(buf, oldValue, (f"Decrementing previously stored reference"))
+      decrefRaw(buf, oldValue, "Decrementing previously stored reference")
     }
 
     // Fastpath lookup for itable entry calculated based on input traitId
